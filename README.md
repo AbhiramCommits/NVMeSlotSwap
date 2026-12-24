@@ -108,6 +108,7 @@ overwrite its data.
 
 - No real SSD has been used, and the driver has never activated firmware outside my own emulation.
 - QEMU ran without hardware virtualization for the table above, so its times say little about speed.
+  CI repeats the same run on x86-64 with KVM.
 - The workload finishes its outstanding commands before a controller reset. Commands that a reset
   cuts off are not retried.
 - Completions are polled; there are no interrupts. One namespace with 4 KiB blocks, and at most two

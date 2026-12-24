@@ -75,7 +75,7 @@ protected:
             return false;
         }
         std::memcpy(static_cast<char*>(asq_) + sq_idx_ * 64, &sqe, 64);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        nvme_wmb();
         nvme_dbl_write(bar0_, NVME_SQ_DBL(0, stride_), static_cast<uint32_t>(sq_idx_ + 1));
         sq_idx_++;
         return true;
@@ -259,7 +259,7 @@ TEST_F(DeviceTest, Prp2AndPrpListTransfers) {
     };
     auto ring_io = [&](uint16_t slot, const nvme_sqe& s) {
         std::memcpy(static_cast<char*>(sq) + slot * 64, &s, 64);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        nvme_wmb();
         nvme_dbl_write(bar0_, NVME_SQ_DBL(1, stride_), slot + 1u);
     };
     auto wait_io = [&](uint16_t slot, uint32_t timeout_ms = 2000) {
