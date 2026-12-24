@@ -19,7 +19,7 @@ endif()
 
 option(NVMESS_SANITIZE "Build with AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 option(NVMESS_TSAN "Build with ThreadSanitizer" OFF)
-option(NVMESS_BACKEND_VFIO "Build the Linux VFIO/uio backend (compile-only on macOS)" OFF)
+option(NVMESS_BACKEND_VFIO "Build the VFIO backend (Linux only)" OFF)
 option(NVMESS_BUILD_TESTS "Build the GoogleTest suite" ON)
 
 if(NVMESS_SANITIZE AND NVMESS_TSAN)

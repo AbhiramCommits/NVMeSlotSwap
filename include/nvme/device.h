@@ -16,6 +16,7 @@
 
 #include "nvme/regs.h"
 #include "nvme/spec.h"
+#include "nvme/transport.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +53,12 @@ void nvme_dev_destroy(nvme_dev_t* dev);
 volatile void* nvme_dev_bar0(nvme_dev_t* dev);
 uint32_t nvme_dev_bar0_size(const nvme_dev_t* dev);
 uint32_t nvme_dev_doorbell_stride(const nvme_dev_t* dev);
+const struct nvme_transport* nvme_dev_transport(const nvme_dev_t* dev);
+
+/* Faults for testing the checks: the next `count` writes report success without storing anything,
+ * or the next `count` I/O commands never complete. */
+void nvme_dev_lose_writes(nvme_dev_t* dev, uint32_t count);
+void nvme_dev_lose_completions(nvme_dev_t* dev, uint32_t count);
 
 /* Page-aligned shared memory; out_iova receives the device-visible address. */
 void* nvme_dev_dma_map(nvme_dev_t* dev, size_t len, uint64_t* out_iova);

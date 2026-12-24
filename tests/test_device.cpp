@@ -75,7 +75,7 @@ protected:
             return false;
         }
         std::memcpy(static_cast<char*>(asq_) + sq_idx_ * 64, &sqe, 64);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        nvme_wmb();
         nvme_dbl_write(bar0_, NVME_SQ_DBL(0, stride_), static_cast<uint32_t>(sq_idx_ + 1));
         sq_idx_++;
         return true;
@@ -112,7 +112,7 @@ protected:
         std::memset(&cq_sqe, 0, sizeof(cq_sqe));
         cq_sqe.opc = NVME_ADMIN_CREATE_CQ;
         cq_sqe.prp1 = cq_iova;
-        cq_sqe.cdw10 = (depth - 1u) | (static_cast<uint32_t>(qid) << 16);
+        cq_sqe.cdw10 = ((depth - 1u) << 16) | qid;
         cq_sqe.cdw11 = 1;
         if (!submit_admin(cq_sqe) || !wait_cqe()) {
             return false;
@@ -127,7 +127,7 @@ protected:
         std::memset(&sq_sqe, 0, sizeof(sq_sqe));
         sq_sqe.opc = NVME_ADMIN_CREATE_SQ;
         sq_sqe.prp1 = sq_iova;
-        sq_sqe.cdw10 = (depth - 1u) | (static_cast<uint32_t>(qid) << 16);
+        sq_sqe.cdw10 = ((depth - 1u) << 16) | qid;
         sq_sqe.cdw11 = 1u | (static_cast<uint32_t>(qid) << 16);
         if (!submit_admin(sq_sqe) || !wait_cqe()) {
             return false;
@@ -173,16 +173,13 @@ TEST_F(DeviceTest, EnableResetReenableSequence) {
     EXPECT_EQ(2u, nvme_dev_ready_count(dev_));
 }
 
-TEST_F(DeviceTest, AdminCommandRejectedBeforeReady) {
+TEST_F(DeviceTest, AdminCommandIgnoredBeforeReady) {
     program_admin_registers();
-    /* No CC.EN yet.  The controller must complete the command with
-     * INVALID_FIELD instead of executing it. */
-    nvme_sqe sqe = identify_sqe(data_iova_, NVME_ID_CNS_CONTROLLER);
-    sqe.cid = 77;
-    ASSERT_TRUE(submit_admin(sqe));
-    ASSERT_TRUE(wait_cqe());
-    EXPECT_EQ(NVME_SC_INVALID_FIELD, last_sc());
-    EXPECT_EQ(77, last_cqe_.cid);
+    ASSERT_TRUE(submit_admin(identify_sqe(data_iova_, NVME_ID_CNS_CONTROLLER)));
+    EXPECT_FALSE(wait_cqe(50));
+    /* Enabling clears the doorbells, so the command is not executed late either. */
+    ASSERT_TRUE(enable());
+    EXPECT_FALSE(wait_cqe(50));
 }
 
 TEST_F(DeviceTest, IdentifyControllerAndNamespace) {
@@ -198,8 +195,8 @@ TEST_F(DeviceTest, IdentifyControllerAndNamespace) {
     EXPECT_EQ(1u, id.nn);
     EXPECT_EQ(0x00010400u, id.ver);
     EXPECT_NE(0u, id.frmw & NVME_FRMW_SLOT1_RO);
-    EXPECT_NE(0u, id.oacs & NVME_OACS_FW_DOWNLOAD);
-    EXPECT_NE(0u, id.oacs & NVME_OACS_FW_COMMIT);
+    EXPECT_NE(0u, id.oacs & NVME_OACS_FIRMWARE);
+    EXPECT_NE(0u, id.frmw & NVME_FRMW_ACTIVATE_WITHOUT_RESET);
     cq_idx_++;
 
     ASSERT_TRUE(submit_admin(identify_sqe(data_iova_, NVME_ID_CNS_NAMESPACE, 1)));
@@ -259,7 +256,7 @@ TEST_F(DeviceTest, Prp2AndPrpListTransfers) {
     };
     auto ring_io = [&](uint16_t slot, const nvme_sqe& s) {
         std::memcpy(static_cast<char*>(sq) + slot * 64, &s, 64);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        nvme_wmb();
         nvme_dbl_write(bar0_, NVME_SQ_DBL(1, stride_), slot + 1u);
     };
     auto wait_io = [&](uint16_t slot, uint32_t timeout_ms = 2000) {
@@ -302,7 +299,7 @@ TEST_F(DeviceTest, Prp2AndPrpListTransfers) {
     /* LBA out of range must be rejected, not silently truncated. */
     ring_io(4, io_sqe(NVME_IO_READ, cfg_.ns_lba_count - 1, 2, r1i, r2i));
     ASSERT_TRUE(wait_io(4));
-    EXPECT_EQ(NVME_SC_INVALID_FIELD, nvme_cqe_sc(io_cq[4].status));
+    EXPECT_EQ(NVME_SC_LBA_OUT_OF_RANGE, nvme_cqe_sc(io_cq[4].status));
 }
 
 } // namespace

@@ -1,93 +1,36 @@
-# Reproducing the VFIO path on Linux
+# Running on a PCI controller through VFIO
 
-The macOS build host used for the measurements in this repository cannot run
-VFIO.  `src/backend_vfio.cpp` is therefore **compile-verified only** here; it is
-built by CI on `ubuntu-latest` with `-DNVMESS_BACKEND_VFIO=ON`, but no number in
-`results/` comes from it.  This guide is the exact procedure for a Linux host.
+## In QEMU
 
-## 1. Build with the VFIO backend
+`qemu/run.sh` runs in the image of `qemu/Dockerfile`. It builds the driver, packs it with the VFIO
+modules into a small initramfs, and boots a guest whose NVMe controller QEMU emulates. In the guest,
+`qemu/init` binds the controller to `vfio-pci` and runs `qemu/tests.sh`. Afterwards
+`qemu/collect.py` checks the disk image and writes `results/qemu.json`.
+
+It works on arm64 (`virt` machine with an SMMUv3) and x86-64 (`q35` with an Intel IOMMU), with KVM
+if `/dev/kvm` is there. To run your own script in the guest, pass it as an argument. To see QEMU's
+view of protocol errors, set `QEMU_ARGS="-trace pci_nvme_err* -trace pci_nvme_ub*"`.
+
+QEMU 10.0 supports the Firmware Slot log page (0x03), but not Firmware Image Download (0x11), and
+Identify Controller reports that firmware commands are not supported.
+
+## On your own hardware
+
+This has not been tried. **`io` and `swap-test` overwrite the first namespace, and `swap-test` with
+an action from 0 to 3 sends a firmware image in this project's own format.** A real SSD should
+refuse such an image, but do not try it on one whose data or warranty you need.
+
+`vfio-probe` and `ident` do not write to the namespace, but they do take the controller away from
+Linux, and `ident` resets it. With the IOMMU enabled:
 
 ```bash
-cmake -S . -B build-vfio -DNVMESS_BACKEND_VFIO=ON
-cmake --build build-vfio -j
-```
-
-This adds `src/backend_vfio.cpp` and the `vfio-probe` subcommand.  The queue
-layer still binds to the in-process controller (`NvmeDriver` throws if the
-backend is not simulated), so `vfio-probe` validates the transport only:
-opening the container and group, setting up the type-1 IOMMU, mapping BAR0 and
-decoding CAP/VS/CSTS.
-
-## 2. Bind the controller to vfio-pci (inside the Linux guest or on bare metal)
-
-```bash
-# 1. Find the NVMe controller and its IOMMU group.
-lspci -nn | grep -i "non-volatile memory"
-BDF=0000:01:00.0
-GROUP=$(basename "$(readlink /sys/bus/pci/devices/$BDF/iommu_group)")
-echo "IOMMU group: $GROUP"
-
-# 2. IOMMU must be on: add to the kernel command line and reboot
-#    Intel:  intel_iommu=on iommu=pt
-#    AMD:    amd_iommu=on iommu=pt
-
-# 3. Detach the kernel driver and bind vfio-pci.
-echo "$BDF" > /sys/bus/pci/devices/$BDF/driver/unbind
+cmake -S . -B build-vfio -DNVMESS_BACKEND_VFIO=ON && cmake --build build-vfio -j
+BDF=0000:01:00.0     # from lspci; must not hold a mounted disk
 echo vfio-pci > /sys/bus/pci/devices/$BDF/driver_override
-echo "$BDF" > /sys/bus/pci/drivers/vfio-pci/bind
-
-# 4. Reserve hugepages for the DMA arena (optional; the backend falls back
-#    to 4 KiB anonymous memory).
-echo 512 > /proc/sys/vm/nr_hugepages
-
-# 5. Probe BAR0 through VFIO.
-./build-vfio/nvmeslotswap vfio-probe --vfio-device "$BDF" --vfio-group /dev/vfio/$GROUP
+echo $BDF > /sys/bus/pci/devices/$BDF/driver/unbind
+echo $BDF > /sys/bus/pci/drivers_probe
+GROUP=$(basename "$(readlink /sys/bus/pci/devices/$BDF/iommu_group)")
+./build-vfio/nvmeslotswap ident --vfio-device $BDF --vfio-group /dev/vfio/$GROUP
 ```
 
-Expected shape of the output:
-
-```
-backend: vfio
-BAR0 mapped, doorbell stride 4 bytes
-CAP=0x... (MQES=1024)  VS=0x00010400  CSTS=0x00000000
-```
-
-The group must contain only devices that are all bound to vfio-pci, otherwise
-`VFIO_GROUP_GET_STATUS` reports it as not viable.
-
-## 3. QEMU-emulated NVMe controller
-
-QEMU's emulated NVMe controller is visible to a Linux guest as a normal PCI
-device, so the same bind procedure works inside the guest.  Boot the guest
-with:
-
-```bash
-truncate -s 8G nvme.img
-qemu-system-x86_64 \
-  -machine q35,accel=kvm \
-  -cpu host -smp 4 -m 8G \
-  -kernel /boot/vmlinuz \
-  -append "root=/dev/vda1 console=ttyS0 intel_iommu=on iommu=pt" \
-  -drive file=rootfs.qcow2,if=virtio,format=qcow2 \
-  -drive file=nvme.img,if=none,id=nvmedisk,format=raw \
-  -device nvme,drive=nvmedisk,serial=NVMESS0001,id=nvme0 \
-  -nographic
-```
-
-Then, inside the guest:
-
-```bash
-lspci -nn | grep -i "QEMU NVM Express"
-# e.g. 00:04.0 Non-Volatile memory controller [0108]: Red Hat, Inc. QEMU NVM Express Controller [1b36:0010]
-```
-
-Bind that BDF to `vfio-pci` exactly as in step 2 and run `vfio-probe`.
-
-### What QEMU's controller does not implement
-
-QEMU's NVMe model implements Identify, queue creation, PRPs and read/write, but
-not Firmware Image Download (0x11), Firmware Commit (0x10) or the Firmware Slot
-Information log page (0x03).  The VFIO path can therefore validate transport,
-doorbells, queue and PRP plumbing against QEMU, but the A/B activation story in
-this repository is demonstrated against the in-repo emulated controller (and
-would work against a real SSD that implements those admin commands).
+Every device in the IOMMU group must be bound to `vfio-pci`.

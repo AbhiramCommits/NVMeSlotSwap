@@ -21,12 +21,11 @@
 #include <stdint.h>
 
 #include "nvme/spec.h"
+#include "nvme/transport.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-typedef struct nvme_dev nvme_dev_t;
 
 /* Return codes for submit/reap. */
 #define NVME_QP_OK 0
@@ -44,9 +43,9 @@ struct nvme_qp {
     uint16_t depth; /* queue entries */
     uint16_t qid;
 
-    /* Free-running reservation counter; index = value % depth. */
+    /* Free-running counters; ring index = value % depth. At most depth - 1 are in flight. */
     uint32_t sq_tail_resv;
-    /* Last tail value published through the doorbell. */
+    /* Entries published so far: producers ring the doorbell in this order. */
     uint32_t sq_tail;
     /* Completion head; only the owner thread advances it. */
     uint32_t cq_head;
@@ -56,7 +55,7 @@ struct nvme_qp {
     volatile uint32_t* sq_db; /* BAR0 SQ tail doorbell */
     volatile uint32_t* cq_db; /* BAR0 CQ head doorbell */
 
-    nvme_dev_t* dev;
+    const struct nvme_transport* io;
 
     /* Statistics (atomic). */
     uint64_t submitted;
@@ -65,7 +64,8 @@ struct nvme_qp {
     uint64_t inflight; /* submitted - reaped */
 };
 
-int nvme_qp_init(struct nvme_qp* qp, nvme_dev_t* dev, uint16_t qid, uint16_t depth);
+int nvme_qp_init(struct nvme_qp* qp, const struct nvme_transport* io, uint16_t qid,
+                 uint16_t depth);
 void nvme_qp_destroy(struct nvme_qp* qp);
 
 /* Re-arm host-side indices after a controller reset.  Queue memory and
@@ -73,7 +73,7 @@ void nvme_qp_destroy(struct nvme_qp* qp);
 void nvme_qp_reset(struct nvme_qp* qp);
 
 /*
- * Reserve a submission slot, copy the 64-byte SQE, release-fence, then write
+ * Reserve a submission slot, copy the 64-byte SQE, then, in reservation order, write
  * the SQ tail doorbell.  Returns NVME_QP_EAGAIN when the ring is full.
  */
 int nvme_qp_submit(struct nvme_qp* qp, const struct nvme_sqe* sqe, uint16_t cid);

@@ -72,9 +72,9 @@ struct nvme_cqe {
 NVME_STATIC_ASSERT(sizeof(struct nvme_cqe) == 16, "NVMe CQE must be 16 bytes");
 
 #define NVME_CQE_PHASE_MASK 0x0001u
-#define NVME_CQE_SC_MASK 0x00FEu
+#define NVME_CQE_SC_MASK 0x01FEu
 #define NVME_CQE_SCT_MASK 0x0E00u
-#define NVME_CQE_DNR 0x4000u
+#define NVME_CQE_DNR 0x8000u
 
 static inline uint16_t nvme_cqe_status_encode(unsigned phase, unsigned sc, unsigned sct, int dnr) {
     return (uint16_t)(((phase & 1u) << 0) | ((sc & 0xFFu) << 1) | ((sct & 0x7u) << 9) |
@@ -156,10 +156,14 @@ enum nvme_status {
     NVME_SC_INVALID_OPCODE = 0x01,
     NVME_SC_INVALID_FIELD = 0x02,
     NVME_SC_INTERNAL = 0x06,
+    NVME_SC_COMMAND_SEQUENCE = 0x0C,
+    NVME_SC_LBA_OUT_OF_RANGE = 0x80,
+    /* Command specific (SCT 1). */
     NVME_SC_FW_SLOT_INVALID = 0x06,
     NVME_SC_FW_IMAGE_INVALID = 0x07,
-    NVME_SC_FW_ACTIVATION_REQUIRES_RESET = 0x0B,
-    NVME_SC_FW_ACTIVATION_REQUIRES_CONV_RESET = 0x10,
+    NVME_SC_FW_REQUIRES_CONVENTIONAL_RESET = 0x0B,
+    NVME_SC_FW_REQUIRES_SUBSYSTEM_RESET = 0x10,
+    NVME_SC_FW_ACTIVATION_REQUIRES_RESET = 0x11, /* controller level reset */
     NVME_SC_FW_ACTIVATION_PROHIBITED = 0x13,
 };
 
@@ -224,19 +228,22 @@ struct nvme_id_ctrl {
     uint32_t nanagrpid;    /* 348 number of ANA group ids            */
     uint32_t pels;         /* 352 persistent event log size          */
     uint8_t rsvd356[156];  /* 356..511                              */
-    uint32_t nn;           /* 512 number of namespaces               */
-    uint16_t oncs;         /* 516 optional NVM command support       */
-    uint16_t fuses;        /* 518 fused operation support            */
-    uint8_t fna;           /* 520 format NVM attributes              */
-    uint8_t vwc;           /* 521 volatile write cache               */
-    uint16_t awun;         /* 522 atomic write unit normal           */
-    uint16_t awupf;        /* 524 atomic write unit power fail       */
-    uint8_t nvscc;         /* 526 NVM vendor specific config         */
-    uint8_t nwpc;          /* 527 namespace write protection capability */
-    uint16_t acwu;         /* 528 atomic compare & write unit        */
-    uint16_t rsvd530;      /* 530                                   */
-    uint32_t sgls;         /* 532 SGL support                       */
-    uint8_t rsvd536[3560]; /* 536..4095                             */
+    uint8_t sqes;          /* 512 submission queue entry size       */
+    uint8_t cqes;          /* 513 completion queue entry size       */
+    uint16_t maxcmd;       /* 514 max outstanding commands          */
+    uint32_t nn;           /* 516 number of namespaces              */
+    uint16_t oncs;         /* 520 optional NVM command support      */
+    uint16_t fuses;        /* 522 fused operation support           */
+    uint8_t fna;           /* 524 format NVM attributes             */
+    uint8_t vwc;           /* 525 volatile write cache              */
+    uint16_t awun;         /* 526 atomic write unit normal          */
+    uint16_t awupf;        /* 528 atomic write unit power fail      */
+    uint8_t icsvscc;       /* 530 vendor specific command config    */
+    uint8_t nwpc;          /* 531 namespace write protection        */
+    uint16_t acwu;         /* 532 atomic compare & write unit       */
+    uint16_t cdfp;         /* 534 copy descriptor formats           */
+    uint32_t sgls;         /* 536 SGL support                       */
+    uint8_t rsvd540[3556]; /* 540..4095                             */
 };
 NVME_STATIC_ASSERT(sizeof(struct nvme_id_ctrl) == 4096, "Identify Controller is 4096 bytes");
 
@@ -244,12 +251,10 @@ NVME_STATIC_ASSERT(sizeof(struct nvme_id_ctrl) == 4096, "Identify Controller is 
 #define NVME_FRMW_SLOT1_RO 0x01u
 #define NVME_FRMW_NUM_SLOTS_SHIFT 1u
 #define NVME_FRMW_NUM_SLOTS_MASK 0x0Eu
-#define NVME_FRMW_FW_SLOT_READ_ONLY 0x10u
+#define NVME_FRMW_ACTIVATE_WITHOUT_RESET 0x10u
 
 /* oacs bits. */
-#define NVME_OACS_FW_DOWNLOAD 0x0004u
-#define NVME_OACS_FW_COMMIT 0x0008u
-#define NVME_OACS_GET_LOG_PAGE 0x0002u
+#define NVME_OACS_FIRMWARE 0x0004u /* Firmware Commit and Image Download */
 
 /* ------------------------------------------------------------------ */
 /* Identify Namespace - 4096 bytes.                                     */
@@ -275,32 +280,27 @@ struct nvme_id_ns {
     uint8_t rescap;            /* 31  reservation capabilities          */
     uint8_t fpi;               /* 32  format progress indicator         */
     uint8_t dlfeat;            /* 33  deallocate logical block features */
-    uint8_t rsvd34[2];         /* 34..35                                */
-    uint16_t nawun;            /* 36  namespace atomic write unit normal */
-    uint16_t nawupf;           /* 38  namespace atomic write unit pf    */
-    uint16_t nacwu;            /* 40  namespace atomic compare & write  */
-    uint16_t nabsn;            /* 42  namespace atomic boundary size    */
-    uint16_t nabo;             /* 44  namespace atomic boundary offset  */
-    uint16_t nabspf;           /* 46  namespace atomic boundary pf      */
-    uint16_t noiob;            /* 48  namespace optimal I/O boundary    */
-    uint8_t nvmcap[16];        /* 50  NVM capacity                      */
-    uint16_t npwg;             /* 66  namespace preferred write granularity */
-    uint16_t npwa;             /* 68  namespace preferred write alignment   */
-    uint16_t npdg;             /* 70  namespace preferred deallocate gran.  */
-    uint16_t npda;             /* 72  namespace preferred deallocate align. */
-    uint16_t nows;             /* 74  namespace optimal write size      */
-    uint16_t mssrl;            /* 76  max single sector read latency    */
-    uint8_t mcl[4];            /* 78  max command latency (unaligned)   */
-    uint8_t msrc;              /* 82  max single sector read latency    */
-    uint8_t rsvd83[1];         /* 83                                    */
-    uint32_t anagrpid;         /* 84  ANA group identifier              */
-    uint8_t rsvd88[3];         /* 88..90                                */
-    uint8_t nsattr;            /* 91  namespace attributes              */
-    uint16_t nvmsetid;         /* 92  NVM set identifier                */
-    uint16_t endgid;           /* 94  endurance group identifier        */
-    uint8_t nguid[16];         /* 96  namespace globally unique id      */
-    uint8_t eui64[8];          /* 112 EUI-64                            */
-    uint8_t rsvd120[8];        /* 120..127                              */
+    uint16_t nawun;            /* 34  namespace atomic write unit normal */
+    uint16_t nawupf;           /* 36  namespace atomic write unit pf    */
+    uint16_t nacwu;            /* 38  namespace atomic compare & write  */
+    uint16_t nabsn;            /* 40  namespace atomic boundary size    */
+    uint16_t nabo;             /* 42  namespace atomic boundary offset  */
+    uint16_t nabspf;           /* 44  namespace atomic boundary pf      */
+    uint16_t noiob;            /* 46  namespace optimal I/O boundary    */
+    uint8_t nvmcap[16];        /* 48  NVM capacity                      */
+    uint16_t npwg;             /* 64  preferred write granularity       */
+    uint16_t npwa;             /* 66  preferred write alignment         */
+    uint16_t npdg;             /* 68  preferred deallocate granularity  */
+    uint16_t npda;             /* 70  preferred deallocate alignment    */
+    uint16_t nows;             /* 72  optimal write size                */
+    uint8_t rsvd74[18];        /* 74..91                                */
+    uint32_t anagrpid;         /* 92  ANA group identifier              */
+    uint8_t rsvd96[3];         /* 96..98                                */
+    uint8_t nsattr;            /* 99  namespace attributes              */
+    uint16_t nvmsetid;         /* 100 NVM set identifier                */
+    uint16_t endgid;           /* 102 endurance group identifier        */
+    uint8_t nguid[16];         /* 104 namespace globally unique id      */
+    uint8_t eui64[8];          /* 120 EUI-64                            */
     struct nvme_lbaf lbaf[64]; /* 128..383                          */
     uint8_t rsvd384[3712];     /* 384..4095                             */
 };
@@ -323,6 +323,11 @@ NVME_STATIC_ASSERT(sizeof(struct nvme_fw_slot_log) == 512,
 #define NVME_AFI_ACTIVE_MASK 0x07u
 #define NVME_AFI_NEXT_SHIFT 4u
 #define NVME_AFI_NEXT_MASK 0x70u
+
+/* Index of the LBA format in use: FLBAS bits 3:0, extended by bits 6:5. */
+static inline unsigned nvme_flbas_index(uint8_t flbas) {
+    return (flbas & 0x0Fu) | ((flbas & 0x60u) >> 1);
+}
 
 static inline uint8_t nvme_afi_encode(unsigned active_slot, unsigned next_slot) {
     return (uint8_t)((active_slot & NVME_AFI_ACTIVE_MASK) |

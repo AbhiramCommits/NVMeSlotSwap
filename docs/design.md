@@ -19,14 +19,15 @@ submission path still uses a compare-exchange reservation so that several
 producers per queue stay safe; the completion path is strictly single-reaper
 because the phase bit is shared state.
 
-## 2. Doorbells are free-running 16-bit indices
+## 2. Doorbells hold ring indices
 
-The value written to an SQ tail doorbell is `(uint16_t)(sq_tail_resv + 1)`, not
-`value % depth`.  The controller derives the memory slot with `index % depth`.
-Masking the doorbell would make a completely full ring look empty (head ==
-tail), so the free-running form is what makes `depth` outstanding commands
-unambiguous.  Queue depths are therefore powers of two (the controller rejects
-anything else), which keeps `index % depth` continuous across the 16-bit wrap.
+The value written to an SQ tail doorbell is the index of the next free entry, `0..entries-1`; a
+controller may reject anything else. A full ring would then look like an empty one, so one entry
+always stays empty: a ring for `depth` outstanding commands has `depth + 1` entries. The host keeps
+free-running 32-bit counters and derives the index with `% entries`.
+
+With several producers, each waits until all earlier reservations are published before it writes the
+doorbell, because the new tail also covers their entries.
 
 ## 3. Memory ordering
 
@@ -34,12 +35,12 @@ Publishing an SQE:
 
 ```
 write SQE bytes
-release fence
-release store to SQ tail doorbell
+nvme_wmb()          (dmb oshst on Arm, a compiler barrier on x86)
+store to SQ tail doorbell
 ```
 
-The fence is required because the SQE bridge and the MMIO doorbell are two
-independent stores; without it the controller may see the tail advance before
+The barrier is required because the SQE is in memory and the doorbell is a device register; an
+ordinary release store does not order the two on Arm. Without it the controller may see the tail advance before
 the SQE is visible.  The device acquire-loads the doorbell before reading the
 SQE.
 
@@ -68,22 +69,25 @@ controllers.
 * A CQE belongs to the consumer when `status & 1 == cq_phase`.
 * `cq_phase` flips exactly once, when the masked index wraps to 0.
 * The host rings the CQ head doorbell once per batch, not once per completion.
-* On controller reset the CQ memory is cleared by the device and the host
-  re-arms `cq_head = 0`, `cq_phase = 1`; this prevents a stale phase match.
+* On a controller reset the host clears the CQ memory and re-arms `cq_head = 0`,
+  `cq_phase = 1`; this prevents a stale phase match.  The controller never clears
+  host memory.
 
 ## 5. Flow control
 
 `inflight = sq_tail_resv - completed` (both free-running counters) and
-`inflight >= depth` means `-EAGAIN`.  `cq_head` is a masked ring index and must
+`inflight >= entries - 1` means `-EAGAIN`.  `cq_head` is a masked ring index and must
 not be used in this calculation.  A full submission ring must never overwrite
 an in-flight SQE; the CAS reservation plus the `-EAGAIN` path guarantees that.
 
 ## 6. Controller reset
 
 `CC.EN 1 -> 0` tears down every I/O queue and the admin queue, clears all
-doorbells, clears CQ memory and drops `CSTS.RDY`.  Before the host clears
+doorbells and drops `CSTS.RDY`.  Before the host clears
 `CC.EN` it must drain in-flight I/O; the workload `pause()` parks each queue
 after its last completion and does not touch the rings while the reset runs.
+Commands cut off by a reset are not retried.  I/O queues are created again
+after the reset, and Set Features (number of queues) comes before the first one.
 A pending firmware activation (`afi.next`) is applied on the next enable.
 
 ## 7. Firmware slots

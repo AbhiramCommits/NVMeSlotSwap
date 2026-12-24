@@ -51,6 +51,7 @@ TEST(SwapIntegrity, Ca3ActivationLosesNothing) {
 
     EXPECT_EQ(0u, stats.dropped) << "the no-reset path must not lose commands";
     EXPECT_EQ(0u, stats.integrity_errors);
+    EXPECT_EQ(0u, workload.read_back());
     EXPECT_EQ(0u, stats.failed);
     EXPECT_EQ(stats.submitted, stats.completed);
     EXPECT_GT(stats.completed, 1000u);
@@ -96,7 +97,52 @@ TEST(SwapIntegrity, FailedCommitRollsBackAndKeepsServing) {
     WorkloadStats stats = workload.stats();
     EXPECT_EQ(0u, stats.dropped);
     EXPECT_EQ(0u, stats.integrity_errors);
+    EXPECT_EQ(0u, workload.read_back());
     EXPECT_EQ("FW1.0.0", updater.active_revision());
+}
+
+/* The checks above are only worth something if they notice these faults. */
+class FaultTest : public ::testing::Test {
+protected:
+    static nvme_dev_cfg small_device() {
+        nvme_dev_cfg cfg;
+        nvme_dev_cfg_default(&cfg);
+        cfg.ns_lba_count = 4096;
+        cfg.max_qid = 2;
+        return cfg;
+    }
+
+    void SetUp() override {
+        driver_.reset_and_enable();
+        driver_.create_io_queues(2, 16);
+        config_.queues = 2;
+        config_.depth = 16;
+        config_.drain_timeout_ms = 200;
+    }
+
+    SimBackend backend_{small_device()};
+    NvmeDriver driver_{backend_};
+    WorkloadConfig config_;
+};
+
+TEST_F(FaultTest, ALostCompletionIsReported) {
+    Workload workload(driver_, config_);
+    workload.prefill();
+    nvme_dev_lose_completions(backend_.device(), 1);
+    workload.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    workload.stop();
+    WorkloadStats stats = workload.stats();
+    EXPECT_EQ(1u, stats.dropped);
+    EXPECT_EQ(stats.submitted, stats.completed + 1);
+}
+
+TEST_F(FaultTest, ALostWriteIsReported) {
+    Workload workload(driver_, config_);
+    nvme_dev_lose_writes(backend_.device(), 1);
+    workload.prefill();
+    EXPECT_EQ(1u, workload.stats().integrity_errors);
+    EXPECT_EQ(1u, workload.read_back());
 }
 
 } // namespace nvme

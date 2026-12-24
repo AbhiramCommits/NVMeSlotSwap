@@ -26,6 +26,7 @@ public:
     virtual void dma_free(void* ptr) = 0;
     virtual const char* name() const = 0;
     virtual bool is_simulated() const = 0;
+    virtual const nvme_transport* transport() const = 0;
     /* Non-null only for backends that host the controller in-process; the
      * VFIO backend reaches the same contract through mapped BAR0/DMA. */
     virtual nvme_dev_t* sim_device() { return nullptr; }
@@ -57,6 +58,7 @@ public:
     void dma_free(void* ptr) override { nvme_dev_dma_unmap(dev_, ptr); }
     const char* name() const override { return "sim"; }
     bool is_simulated() const override { return true; }
+    const nvme_transport* transport() const override { return nvme_dev_transport(dev_); }
     nvme_dev_t* sim_device() override { return dev_; }
 
     nvme_dev_t* device() const { return dev_; }
@@ -65,12 +67,7 @@ private:
     nvme_dev_t* dev_ = nullptr;
 };
 
-/*
- * VFIO backend factory (Linux + -DNVMESS_BACKEND_VFIO=ON only).  The
- * implementation lives in src/backend_vfio.cpp and is documented as
- * unvalidated on the macOS build host; no results in this repository come
- * from it.
- */
+/* A PCI controller bound to vfio-pci (Linux, -DNVMESS_BACKEND_VFIO=ON). */
 Backend* make_vfio_backend(const std::string& device_path, const std::string& group_path);
 
 } // namespace nvme
