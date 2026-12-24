@@ -84,7 +84,6 @@ struct nvme_dev {
     int running;
     int cc_enabled;
     int rdy;
-    int q0_configured;
 
     uint64_t stall_ns;  /* quiesce window used by the next immediate commit */
     int pause_io;       /* IO executors stop fetching new SQEs while set */
@@ -350,15 +349,6 @@ static void post_cqe(nvme_dev_t* dev, struct dev_q* q, uint16_t qid, uint16_t ci
     }
 }
 
-static void zero_ring_memory(nvme_dev_t* dev, struct dev_q* q) {
-    if (q->cq_iova != 0 && q->cq_depth != 0) {
-        uint8_t* p = dev_ptr(dev, q->cq_iova, (size_t)q->cq_depth * NVME_CQ_ENTRY_SIZE);
-        if (p != NULL) {
-            memset(p, 0, (size_t)q->cq_depth * NVME_CQ_ENTRY_SIZE);
-        }
-    }
-}
-
 /* ------------------------------------------------------------------ */
 /* Identify / log page payloads                                        */
 /* ------------------------------------------------------------------ */
@@ -536,10 +526,9 @@ static void quiesce_queue(struct dev_q* q) {
     }
 }
 
-/* Waits for the executor to leave the queue, then clears host-visible state. */
-static void teardown_queue(nvme_dev_t* dev, struct dev_q* q) {
+/* Waits for the executor to leave the queue. Clearing the ring memory is the host's job. */
+static void teardown_queue(struct dev_q* q) {
     quiesce_queue(q);
-    zero_ring_memory(dev, q);
     q->sq_iova = 0;
     q->cq_iova = 0;
     q->sq_depth = 0;
@@ -882,35 +871,6 @@ static int run_queue(nvme_dev_t* dev, uint16_t qid, uint32_t* rng, int max) {
     return done;
 }
 
-/* Admin queue polling when the controller is not ready: commands are
- * completed with INVALID_FIELD instead of being executed. */
-static int run_admin_reject(nvme_dev_t* dev) {
-    struct dev_q* q = &dev->q[NVME_ADMIN_QID];
-    int done = 0;
-    for (;;) {
-        uint32_t tail;
-        uint8_t* raw;
-        if (q->sq_depth == 0) {
-            break;
-        }
-        tail = nvme_dbl_read(dev->bar0, NVME_SQ_DBL(0, dev->stride));
-        if (tail >= q->sq_depth || q->sq_head == tail) {
-            break;
-        }
-        raw = dev_ptr(dev, q->sq_iova + (uint64_t)q->sq_head * NVME_SQ_ENTRY_SIZE,
-                      NVME_SQ_ENTRY_SIZE);
-        if (raw == NULL) {
-            break;
-        }
-        struct nvme_sqe sqe_copy;
-        memcpy(&sqe_copy, raw, sizeof(sqe_copy));
-        q->sq_head = (uint16_t)((q->sq_head + 1u) % q->sq_depth);
-        post_cqe(dev, q, 0, sqe_copy.cid, 0, NVME_SC_INVALID_FIELD, NVME_SCT_GENERIC, 1);
-        done++;
-    }
-    return done;
-}
-
 /* ------------------------------------------------------------------ */
 /* Controller state machine                                            */
 /* ------------------------------------------------------------------ */
@@ -937,10 +897,7 @@ static int setup_admin_queue(nvme_dev_t* dev) {
     q->cq_tail = 0;
     q->cq_phase = 1;
     q->configured = 1;
-    memset(dev_ptr(dev, acq, (size_t)acqs * NVME_CQ_ENTRY_SIZE), 0,
-           (size_t)acqs * NVME_CQ_ENTRY_SIZE);
     __atomic_store_n(&q->active, 1, __ATOMIC_RELEASE);
-    dev->q0_configured = 1;
     return 0;
 }
 
@@ -986,11 +943,10 @@ static void do_disable(nvme_dev_t* dev) {
 
     for (uint32_t qid = 1; qid <= dev->max_qid; ++qid) {
         if (dev->q[qid].configured) {
-            teardown_queue(dev, &dev->q[qid]);
+            teardown_queue(&dev->q[qid]);
         }
     }
-    teardown_queue(dev, &dev->q[NVME_ADMIN_QID]);
-    dev->q0_configured = 0;
+    teardown_queue(&dev->q[NVME_ADMIN_QID]);
 
     /* Doorbells are cleared on reset. */
     size_t dbl_bytes = (size_t)2u * (dev->max_qid + 1u) * dev->stride;
@@ -1026,21 +982,6 @@ static void* controller_thread(void* arg) {
                 spins = 0;
                 hot_until = now_ns() + NVMESS_HOT_WINDOW_NS;
                 continue;
-            }
-        } else {
-            if (!dev->q0_configured) {
-                uint32_t aqa = mmio_rd32(dev, NVME_REG_AQA);
-                if (aqa != 0 && mmio_rd64(dev, NVME_REG_ASQ) != 0 &&
-                    mmio_rd64(dev, NVME_REG_ACQ) != 0) {
-                    (void)setup_admin_queue(dev);
-                }
-            }
-            if (dev->q0_configured) {
-                if (run_admin_reject(dev) > 0) {
-                    spins = 0;
-                    hot_until = now_ns() + NVMESS_HOT_WINDOW_NS;
-                    continue;
-                }
             }
         }
         idle_wait(&spins, now_ns() < hot_until);

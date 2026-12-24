@@ -173,16 +173,13 @@ TEST_F(DeviceTest, EnableResetReenableSequence) {
     EXPECT_EQ(2u, nvme_dev_ready_count(dev_));
 }
 
-TEST_F(DeviceTest, AdminCommandRejectedBeforeReady) {
+TEST_F(DeviceTest, AdminCommandIgnoredBeforeReady) {
     program_admin_registers();
-    /* No CC.EN yet.  The controller must complete the command with
-     * INVALID_FIELD instead of executing it. */
-    nvme_sqe sqe = identify_sqe(data_iova_, NVME_ID_CNS_CONTROLLER);
-    sqe.cid = 77;
-    ASSERT_TRUE(submit_admin(sqe));
-    ASSERT_TRUE(wait_cqe());
-    EXPECT_EQ(NVME_SC_INVALID_FIELD, last_sc());
-    EXPECT_EQ(77, last_cqe_.cid);
+    ASSERT_TRUE(submit_admin(identify_sqe(data_iova_, NVME_ID_CNS_CONTROLLER)));
+    EXPECT_FALSE(wait_cqe(50));
+    /* Enabling clears the doorbells, so the command is not executed late either. */
+    ASSERT_TRUE(enable());
+    EXPECT_FALSE(wait_cqe(50));
 }
 
 TEST_F(DeviceTest, IdentifyControllerAndNamespace) {

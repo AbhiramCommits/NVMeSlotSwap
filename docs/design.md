@@ -69,8 +69,9 @@ controllers.
 * A CQE belongs to the consumer when `status & 1 == cq_phase`.
 * `cq_phase` flips exactly once, when the masked index wraps to 0.
 * The host rings the CQ head doorbell once per batch, not once per completion.
-* On controller reset the CQ memory is cleared by the device and the host
-  re-arms `cq_head = 0`, `cq_phase = 1`; this prevents a stale phase match.
+* On a controller reset the host clears the CQ memory and re-arms `cq_head = 0`,
+  `cq_phase = 1`; this prevents a stale phase match.  The controller never clears
+  host memory.
 
 ## 5. Flow control
 
@@ -82,7 +83,7 @@ an in-flight SQE; the CAS reservation plus the `-EAGAIN` path guarantees that.
 ## 6. Controller reset
 
 `CC.EN 1 -> 0` tears down every I/O queue and the admin queue, clears all
-doorbells, clears CQ memory and drops `CSTS.RDY`.  Before the host clears
+doorbells and drops `CSTS.RDY`.  Before the host clears
 `CC.EN` it must drain in-flight I/O; the workload `pause()` parks each queue
 after its last completion and does not touch the rings while the reset runs.
 Commands cut off by a reset are not retried.  I/O queues are created again
