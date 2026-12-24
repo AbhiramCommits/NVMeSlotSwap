@@ -22,11 +22,13 @@ struct WorkloadConfig {
     uint32_t seed = 12345;
     unsigned io_blocks = 2; /* 4 KiB LBAs per command (2 => 8 KiB, PRP2) */
     double window_half_ms = 200.0;
+    unsigned drain_timeout_ms = 3000; /* a command without a completion by then is lost */
 };
 
 struct WorkloadStats {
     uint64_t submitted = 0;
     uint64_t completed = 0;
+    uint64_t writes_completed = 0;
     uint64_t failed = 0;
     uint64_t dropped = 0;
     uint64_t eagain_stalls = 0;
@@ -46,10 +48,8 @@ struct WorkloadStats {
 };
 
 /*
- * One queue pair per worker thread, QD commands outstanding per queue,
- * deterministic LBA selection.  Every LBA always holds a pattern derived from
- * its own number, so a read can be verified regardless of which thread wrote
- * it; concurrent writers of the same LBA write identical bytes.
+ * One queue pair per worker thread and QD commands outstanding per queue. Every write stores a new
+ * version of its blocks, and reads must return the latest one.
  */
 class Workload {
 public:
@@ -61,9 +61,11 @@ public:
     Workload(const Workload&) = delete;
     Workload& operator=(const Workload&) = delete;
 
-    /* Writes the integrity pattern over the whole namespace through the
-     * driver, then verifies a sample by reading it back. */
+    /* Writes version 1 of every block, then reads all of it back. */
     void prefill();
+    /* After stop(): reads the whole namespace and returns how many extents are not at their
+     * latest version. */
+    uint64_t read_back();
     uint64_t prefill_lba_count() const { return ns_lbas_; }
 
     void start();
@@ -87,11 +89,17 @@ public:
 private:
     void fill_buffer(DmaBuffer* buf, uint64_t slba) const;
     bool verify_buffer(const DmaBuffer* buf, uint64_t slba) const;
+    uint64_t pass_over_namespace(bool write);
 
     NvmeDriver& driver_;
     WorkloadConfig cfg_;
     uint64_t ns_lbas_ = 0;
     uint16_t io_blocks_ = 2;
+
+    /* Per extent of io_blocks_ blocks: the version written last, and whether a command is in
+     * flight. While the workers run, each touches only its own extents. */
+    std::vector<uint32_t> versions_;
+    std::vector<uint8_t> busy_;
 
     std::vector<std::unique_ptr<Worker>> workers_;
     std::atomic<bool> stop_{false};
@@ -101,6 +109,7 @@ private:
     /* Shared aggregates. */
     std::atomic<uint64_t> submitted_{0};
     std::atomic<uint64_t> completed_{0};
+    std::atomic<uint64_t> writes_completed_{0};
     std::atomic<uint64_t> failed_{0};
     std::atomic<uint64_t> eagain_{0};
     std::atomic<uint64_t> integrity_errors_{0};

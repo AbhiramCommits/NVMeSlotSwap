@@ -1,14 +1,14 @@
 /*
- * queue.c - lock-free submission/completion ring layer.
+ * queue.c - submission/completion ring layer.
  *
- * Why the fences are where they are
- * ---------------------------------
- * The SQE bytes and the SQ tail doorbell are two separate stores that the
- * controller observes through different paths (shared memory and MMIO).  x86
- * and arm64 both allow those stores to become visible out of order, so a
- * controller could see the doorbell advance before it sees the SQE it was
- * meant to publish.  The release fence before the doorbell store prevents
- * that; the doorbell itself is a release store for the same reason.
+ * Why the barrier and the ordering are where they are
+ * ---------------------------------------------------
+ * The SQE bytes and the SQ tail doorbell are two separate stores that the controller observes
+ * through different paths (memory and MMIO). nvme_wmb() keeps the doorbell from overtaking the
+ * SQE that it publishes.
+ *
+ * A doorbell holds a ring index (0 to depth - 1). One entry always stays empty, because a full
+ * ring would otherwise look like an empty one.
  *
  * On the completion side the phase tag is the only field the host may read
  * before it knows the CQE is valid.  The status word is loaded with acquire
@@ -24,37 +24,45 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "nvme/device.h"
 #include "nvme/regs.h"
 
-int nvme_qp_init(struct nvme_qp* qp, nvme_dev_t* dev, uint16_t qid, uint16_t depth) {
-    if (qp == NULL || dev == NULL || depth < 2) {
+static inline void cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+}
+
+int nvme_qp_init(struct nvme_qp* qp, const struct nvme_transport* io, uint16_t qid,
+                 uint16_t depth) {
+    if (qp == NULL || io == NULL || depth < 2) {
         return -EINVAL;
     }
 
     memset(qp, 0, sizeof(*qp));
     qp->depth = depth;
     qp->qid = qid;
-    qp->dev = dev;
+    qp->io = io;
     qp->sq_bytes = (uint32_t)depth * NVME_SQ_ENTRY_SIZE;
     qp->cq_bytes = (uint32_t)depth * NVME_CQ_ENTRY_SIZE;
 
-    qp->sq = (struct nvme_sqe*)nvme_dev_dma_map(dev, qp->sq_bytes, &qp->sq_iova);
+    qp->sq = (struct nvme_sqe*)io->dma_map(io->ctx, qp->sq_bytes, &qp->sq_iova);
     if (qp->sq == NULL) {
         return -ENOMEM;
     }
-    qp->cq = (struct nvme_cqe*)nvme_dev_dma_map(dev, qp->cq_bytes, &qp->cq_iova);
+    qp->cq = (struct nvme_cqe*)io->dma_map(io->ctx, qp->cq_bytes, &qp->cq_iova);
     if (qp->cq == NULL) {
-        nvme_dev_dma_unmap(dev, qp->sq);
+        io->dma_unmap(io->ctx, qp->sq);
         memset(qp, 0, sizeof(*qp));
         return -ENOMEM;
     }
     memset(qp->sq, 0, qp->sq_bytes);
     memset(qp->cq, 0, qp->cq_bytes);
 
-    uint32_t stride = nvme_dev_doorbell_stride(dev);
-    qp->sq_db = (volatile uint32_t*)((volatile char*)nvme_dev_bar0(dev) + NVME_SQ_DBL(qid, stride));
-    qp->cq_db = (volatile uint32_t*)((volatile char*)nvme_dev_bar0(dev) + NVME_CQ_DBL(qid, stride));
+    uint32_t stride = io->doorbell_stride;
+    qp->sq_db = (volatile uint32_t*)((volatile char*)io->bar0 + NVME_SQ_DBL(qid, stride));
+    qp->cq_db = (volatile uint32_t*)((volatile char*)io->bar0 + NVME_CQ_DBL(qid, stride));
 
     qp->cq_phase = 1;
     qp->sq_tail_resv = 0;
@@ -64,14 +72,14 @@ int nvme_qp_init(struct nvme_qp* qp, nvme_dev_t* dev, uint16_t qid, uint16_t dep
 }
 
 void nvme_qp_destroy(struct nvme_qp* qp) {
-    if (qp == NULL || qp->dev == NULL) {
+    if (qp == NULL || qp->io == NULL) {
         return;
     }
     if (qp->sq != NULL) {
-        nvme_dev_dma_unmap(qp->dev, qp->sq);
+        qp->io->dma_unmap(qp->io->ctx, qp->sq);
     }
     if (qp->cq != NULL) {
-        nvme_dev_dma_unmap(qp->dev, qp->cq);
+        qp->io->dma_unmap(qp->io->ctx, qp->cq);
     }
     memset(qp, 0, sizeof(*qp));
 }
@@ -114,7 +122,7 @@ int nvme_qp_submit(struct nvme_qp* qp, const struct nvme_sqe* sqe, uint16_t cid)
         /* `completed` is free-running (unlike the masked cq_head index), so it
          * pairs with sq_tail_resv to give an exact in-flight count. */
         uint32_t done = (uint32_t)__atomic_load_n(&qp->completed, __ATOMIC_ACQUIRE);
-        if ((uint16_t)(cur - done) >= qp->depth) {
+        if (cur - done >= qp->depth - 1u) { /* full: one entry always stays empty */
             __atomic_fetch_add(&qp->stalls, 1, __ATOMIC_RELAXED);
             return NVME_QP_EAGAIN;
         }
@@ -128,14 +136,14 @@ int nvme_qp_submit(struct nvme_qp* qp, const struct nvme_sqe* sqe, uint16_t cid)
     memcpy(slot, sqe, sizeof(*slot));
     slot->cid = cid;
 
-    /* Doorbells carry a free-running 16-bit index; the controller derives the
-     * memory slot with (index % depth).  A masked value would make a full ring
-     * indistinguishable from an empty one when depth commands are outstanding. */
-    uint16_t tail = (uint16_t)(cur + 1u);
-    /* Release stores publish the SQE written above to any reader that
-     * acquires either the tail or the doorbell. */
-    __atomic_store_n(&qp->sq_tail, tail, __ATOMIC_RELEASE);
-    __atomic_store_n(qp->sq_db, tail, __ATOMIC_RELEASE);
+    /* The doorbell publishes every entry before the new tail, so wait for the producers that
+     * reserved earlier entries. */
+    while (__atomic_load_n(&qp->sq_tail, __ATOMIC_ACQUIRE) != cur) {
+        cpu_relax();
+    }
+    nvme_wmb();
+    __atomic_store_n(qp->sq_db, (cur + 1u) % qp->depth, __ATOMIC_RELEASE);
+    __atomic_store_n(&qp->sq_tail, cur + 1u, __ATOMIC_RELEASE);
 
     __atomic_add_fetch(&qp->submitted, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&qp->inflight, 1, __ATOMIC_RELAXED);
@@ -169,7 +177,8 @@ int nvme_qp_reap(struct nvme_qp* qp, struct nvme_cqe* out, int max) {
             phase ^= 1u;
         }
         n++;
-        __atomic_fetch_add(&qp->completed, 1, __ATOMIC_RELAXED);
+        /* Frees a submission entry; pairs with the acquire load in nvme_qp_submit(). */
+        __atomic_fetch_add(&qp->completed, 1, __ATOMIC_RELEASE);
         __atomic_fetch_sub(&qp->inflight, 1, __ATOMIC_RELAXED);
     }
 
@@ -185,7 +194,7 @@ int nvme_qp_reap(struct nvme_qp* qp, struct nvme_cqe* out, int max) {
 bool nvme_qp_full(const struct nvme_qp* qp) {
     uint32_t resv = __atomic_load_n(&qp->sq_tail_resv, __ATOMIC_RELAXED);
     uint32_t done = (uint32_t)__atomic_load_n(&qp->completed, __ATOMIC_ACQUIRE);
-    return (uint16_t)(resv - done) >= qp->depth;
+    return resv - done >= qp->depth - 1u;
 }
 
 uint64_t nvme_qp_submitted(const struct nvme_qp* qp) {

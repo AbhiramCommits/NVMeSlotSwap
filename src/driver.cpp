@@ -36,7 +36,7 @@ namespace {
 Completion to_completion(const nvme_cqe& cqe) {
     Completion c;
     c.cid = cqe.cid;
-    c.status = cqe.status;
+    c.status = cqe.status & static_cast<uint16_t>(~NVME_CQE_PHASE_MASK);
     c.sc = nvme_cqe_sc(cqe.status);
     c.sct = nvme_cqe_sct(cqe.status);
     c.dnr = nvme_cqe_dnr(cqe.status) != 0;
@@ -121,34 +121,17 @@ size_t DmaBufferPool::free_count() const {
 NvmeDriver::NvmeDriver(Backend& backend) : backend_(backend), admin_pool_(backend, 4096, 4) {
     bar0_ = backend_.bar0();
     doorbell_stride_ = backend_.doorbell_stride();
-    if (backend_.sim_device() == nullptr) {
-        throw std::runtime_error(
-            "this driver build requires an in-process controller backend; the VFIO "
-            "backend is compile-only in this repository");
-    }
     if (bar0_ == nullptr || doorbell_stride_ < 4) {
         throw std::runtime_error("backend did not provide a BAR0 window");
     }
 }
 
 NvmeDriver::~NvmeDriver() {
+    /* Stop the controller first: it may still write to the memory that is freed below. */
     try {
-        if (enabled_) {
-            for (auto& q : queues_) {
-                nvme_sqe sqe{};
-                sqe.opc = NVME_ADMIN_DELETE_SQ;
-                sqe.nsid = 1;
-                sqe.cdw10 = static_cast<uint32_t>(q->qp.qid) << 16;
-                (void)sync_admin(sqe);
-                nvme_sqe cqe_sqe{};
-                cqe_sqe.opc = NVME_ADMIN_DELETE_CQ;
-                cqe_sqe.nsid = 1;
-                cqe_sqe.cdw10 = static_cast<uint32_t>(q->qp.qid) << 16;
-                (void)sync_admin(cqe_sqe);
-            }
-        }
+        controller_reset();
     } catch (...) {
-        /* best effort during teardown */
+        /* nothing more can be done during teardown */
     }
     for (auto& q : queues_) {
         nvme_qp_destroy(&q->qp);
@@ -163,9 +146,10 @@ bool NvmeDriver::is_ready() {
     return (nvme_mmio_read32(bar0_, NVME_REG_CSTS) & NVME_CSTS_RDY) != 0;
 }
 
-bool NvmeDriver::wait_ready(uint32_t timeout_us) {
-    const uint64_t deadline = now_ns() + static_cast<uint64_t>(timeout_us) * 1000ull;
-    while (!is_ready()) {
+bool NvmeDriver::wait_ready(bool ready) {
+    const uint64_t cap = nvme_mmio_read64(bar0_, NVME_REG_CAP);
+    const uint64_t deadline = now_ns() + (nvme_cap_timeout_ms(cap) + 500ull) * 1000000ull;
+    while (is_ready() != ready) {
         if (now_ns() > deadline) {
             return false;
         }
@@ -179,28 +163,25 @@ void NvmeDriver::controller_reset() {
         return;
     }
     nvme_mmio_write32(bar0_, NVME_REG_CC, 0);
-    const uint64_t deadline = now_ns() + 1000000000ull;
-    while (is_ready()) {
-        if (now_ns() > deadline) {
-            throw std::runtime_error("controller did not clear CSTS.RDY on reset");
-        }
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
-    }
     enabled_ = false;
-    io_depth_ = 0;
+    if (!wait_ready(false)) {
+        throw std::runtime_error("controller did not clear CSTS.RDY on reset");
+    }
 }
 
 void NvmeDriver::reset_and_enable() {
     if (enabled_) {
         controller_reset();
-    } else if (is_ready()) {
-        /* Belt and braces: leave nothing programmed from a prior life. */
+    } else if ((nvme_mmio_read32(bar0_, NVME_REG_CC) & NVME_CC_EN) != 0) {
+        /* Left enabled by whoever used it before. */
         nvme_mmio_write32(bar0_, NVME_REG_CC, 0);
-        (void)wait_ready(1000);
+        if (!wait_ready(false)) {
+            throw std::runtime_error("controller did not clear CSTS.RDY on reset");
+        }
     }
 
     if (admin_.qp.sq == nullptr) {
-        if (nvme_qp_init(&admin_.qp, backend_.sim_device(), NVME_ADMIN_QID, kAdminDepth) != 0) {
+        if (nvme_qp_init(&admin_.qp, backend_.transport(), NVME_ADMIN_QID, kAdminDepth) != 0) {
             throw std::runtime_error("failed to allocate the admin queue pair");
         }
         admin_.depth = kAdminDepth;
@@ -216,7 +197,7 @@ void NvmeDriver::reset_and_enable() {
     nvme_mmio_write32(bar0_, NVME_REG_CC,
                       NVME_CC_EN | (6u << NVME_CC_IOSQES_SHIFT) | (4u << NVME_CC_IOCQES_SHIFT));
 
-    if (!wait_ready(3000000)) {
+    if (!wait_ready(true)) {
         throw std::runtime_error("controller failed to set CSTS.RDY");
     }
     uint32_t csts = nvme_mmio_read32(bar0_, NVME_REG_CSTS);
@@ -331,8 +312,8 @@ IdentifyNs NvmeDriver::identify_ns(uint32_t nsid) {
     out.nsze = id.nsze;
     out.ncap = id.ncap;
     out.nuse = id.nuse;
-    out.lbads = id.lbaf[0].ds;
-    out.lba_size = 1ull << id.lbaf[0].ds;
+    out.lbads = id.lbaf[nvme_flbas_index(id.flbas)].ds;
+    out.lba_size = 1ull << out.lbads;
     return out;
 }
 
@@ -368,79 +349,68 @@ void NvmeDriver::set_number_of_queues(unsigned count) {
     sqe.opc = NVME_ADMIN_SET_FEATURES;
     sqe.cdw10 = NVME_FEAT_NUM_QUEUES;
     sqe.cdw11 = ((count - 1u) << 16) | (count - 1u);
-    (void)sync_admin(sqe);
+    Completion c = sync_admin_checked(sqe, "Set Features (number of queues)");
+    if ((c.cdw0 & 0xFFFFu) + 1u < count || (c.cdw0 >> 16) + 1u < count) {
+        throw std::runtime_error("the controller grants fewer I/O queues than requested");
+    }
+}
+
+void NvmeDriver::create_queue_pair(const QueuePair& q) {
+    const uint32_t id_and_size = ((static_cast<uint32_t>(q.depth) - 1u) << 16) | q.qp.qid;
+
+    nvme_sqe cq{};
+    cq.opc = NVME_ADMIN_CREATE_CQ;
+    cq.prp1 = q.qp.cq_iova;
+    cq.cdw10 = id_and_size;
+    cq.cdw11 = 1u; /* physically contiguous */
+    sync_admin_checked(cq, "Create I/O Completion Queue");
+
+    nvme_sqe sq{};
+    sq.opc = NVME_ADMIN_CREATE_SQ;
+    sq.prp1 = q.qp.sq_iova;
+    sq.cdw10 = id_and_size;
+    sq.cdw11 = 1u | (static_cast<uint32_t>(q.qp.qid) << 16);
+    sync_admin_checked(sq, "Create I/O Submission Queue");
 }
 
 void NvmeDriver::create_io_queues(unsigned count, uint16_t depth) {
     if (!enabled_) {
         throw std::runtime_error("create_io_queues called before the controller was enabled");
     }
-    if (count == 0 || count > 32 || depth < 2) {
+    const uint32_t max_entries = nvme_cap_mqes(nvme_mmio_read64(bar0_, NVME_REG_CAP)) + 1u;
+    const uint32_t entries = depth + 1u; /* one entry of a ring always stays empty */
+    if (count == 0 || count > 32 || depth < 1 || entries > max_entries) {
         throw std::invalid_argument("invalid queue count/depth");
     }
     if (!queues_.empty()) {
         destroy_io_queues();
     }
+    set_number_of_queues(count); /* must come before the first queue */
     queues_.reserve(count);
     for (unsigned i = 1; i <= count; ++i) {
         auto qp = std::make_unique<QueuePair>();
-        if (nvme_qp_init(&qp->qp, backend_.sim_device(), static_cast<uint16_t>(i), depth) != 0) {
+        if (nvme_qp_init(&qp->qp, backend_.transport(), static_cast<uint16_t>(i),
+                         static_cast<uint16_t>(entries)) != 0) {
             throw std::runtime_error("failed to allocate an I/O queue pair");
         }
-        qp->depth = depth;
+        qp->depth = static_cast<uint16_t>(entries);
         qp->next_cid = 1;
         queues_.push_back(std::move(qp));
-    }
-
-    for (unsigned i = 0; i < count; ++i) {
-        QueuePair& q = *queues_[i];
-        const uint16_t qid = q.qp.qid;
-
-        nvme_sqe cq{};
-        cq.opc = NVME_ADMIN_CREATE_CQ;
-        cq.nsid = 1;
-        cq.prp1 = q.qp.cq_iova;
-        cq.cdw10 = (static_cast<uint32_t>(depth) - 1u) | (static_cast<uint32_t>(qid) << 16);
-        cq.cdw11 = 1u; /* physically contiguous */
-        sync_admin_checked(cq, "Create I/O Completion Queue");
-
-        nvme_sqe sq{};
-        sq.opc = NVME_ADMIN_CREATE_SQ;
-        sq.nsid = 1;
-        sq.prp1 = q.qp.sq_iova;
-        sq.cdw10 = (static_cast<uint32_t>(depth) - 1u) | (static_cast<uint32_t>(qid) << 16);
-        sq.cdw11 = 1u | (static_cast<uint32_t>(qid) << 16);
-        sync_admin_checked(sq, "Create I/O Submission Queue");
+        create_queue_pair(*queues_.back());
     }
     io_depth_ = depth;
-    set_number_of_queues(count);
 }
 
 void NvmeDriver::recreate_io_queues() {
     if (!enabled_ || queues_.empty()) {
         throw std::runtime_error("recreate_io_queues requires an enabled controller");
     }
+    set_number_of_queues(static_cast<unsigned>(queues_.size()));
     for (auto& q : queues_) {
         nvme_qp_reset(&q->qp);
         q->next_cid = 1;
-        nvme_sqe cq{};
-        cq.opc = NVME_ADMIN_CREATE_CQ;
-        cq.nsid = 1;
-        cq.prp1 = q->qp.cq_iova;
-        cq.cdw10 =
-            (static_cast<uint32_t>(q->depth) - 1u) | (static_cast<uint32_t>(q->qp.qid) << 16);
-        cq.cdw11 = 1u;
-        sync_admin_checked(cq, "Create I/O Completion Queue");
-        nvme_sqe sq{};
-        sq.opc = NVME_ADMIN_CREATE_SQ;
-        sq.nsid = 1;
-        sq.prp1 = q->qp.sq_iova;
-        sq.cdw10 =
-            (static_cast<uint32_t>(q->depth) - 1u) | (static_cast<uint32_t>(q->qp.qid) << 16);
-        sq.cdw11 = 1u | (static_cast<uint32_t>(q->qp.qid) << 16);
-        sync_admin_checked(sq, "Create I/O Submission Queue");
+        create_queue_pair(*q);
     }
-    set_number_of_queues(static_cast<unsigned>(queues_.size()));
 }
 
 void NvmeDriver::destroy_io_queues() {
@@ -448,13 +418,11 @@ void NvmeDriver::destroy_io_queues() {
         for (auto& q : queues_) {
             nvme_sqe sq{};
             sq.opc = NVME_ADMIN_DELETE_SQ;
-            sq.nsid = 1;
-            sq.cdw10 = static_cast<uint32_t>(q->qp.qid) << 16;
+            sq.cdw10 = q->qp.qid;
             (void)sync_admin(sq);
             nvme_sqe cq{};
             cq.opc = NVME_ADMIN_DELETE_CQ;
-            cq.nsid = 1;
-            cq.cdw10 = static_cast<uint32_t>(q->qp.qid) << 16;
+            cq.cdw10 = q->qp.qid;
             (void)sync_admin(cq);
         }
     }
@@ -557,6 +525,12 @@ std::optional<Completion> NvmeDriver::poll(unsigned q) {
 }
 
 void NvmeDriver::set_self_test_fail(bool fail) {
+    if (backend_.sim_device() == nullptr) {
+        if (fail) {
+            throw std::runtime_error("only the emulated controller can be told to fail");
+        }
+        return;
+    }
     nvme_dev_set_self_test_fail(backend_.sim_device(), fail ? 1 : 0);
 }
 
@@ -650,6 +624,7 @@ StageResult FirmwareUpdater::stage(unsigned slot, const std::vector<uint8_t>& im
         Completion c = driver_.sync_admin(sqe);
         if (!c.ok()) {
             result.status = static_cast<uint16_t>(c.sc);
+            result.sct = c.sct;
             result.elapsed_us = (now_ns() - start) / 1000;
             pool.release(buf);
             return result;
@@ -680,7 +655,10 @@ CommitResult FirmwareUpdater::commit(unsigned slot, CommitAction action) {
     FwSlotInfo after = read_slot_log();
     CommitResult r;
     r.status = static_cast<uint16_t>(c.sc);
-    r.requires_reset = (c.sc == NVME_SC_FW_ACTIVATION_REQUIRES_RESET);
+    r.requires_reset = c.sct == NVME_SCT_COMMAND_SPECIFIC &&
+                       (c.sc == NVME_SC_FW_ACTIVATION_REQUIRES_RESET ||
+                        c.sc == NVME_SC_FW_REQUIRES_CONVENTIONAL_RESET ||
+                        c.sc == NVME_SC_FW_REQUIRES_SUBSYSTEM_RESET);
     r.active_slot = after.active_slot;
     r.next_slot = after.next_slot;
     if (after.active_slot >= 1 && after.active_slot <= 7) {

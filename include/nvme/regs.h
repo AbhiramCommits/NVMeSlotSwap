@@ -112,7 +112,19 @@ static inline void nvme_mmio_write64(volatile void* bar0, uint32_t off, uint64_t
     __atomic_store_n(p, val, __ATOMIC_RELEASE);
 }
 
-/* Doorbell helpers.  The store must follow a release fence (see queue.c). */
+/*
+ * Make every earlier write to memory visible to the controller before the next register write.
+ * A C release store does not promise that for device memory on Arm.
+ */
+static inline void nvme_wmb(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("dmb oshst" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory"); /* x86 keeps stores in order */
+#endif
+}
+
+/* Doorbell helpers. The store must follow nvme_wmb() (see queue.c). */
 static inline void nvme_dbl_write(volatile void* bar0, uint32_t off, uint32_t val) {
     uint32_t* p = (uint32_t*)((volatile char*)bar0 + off);
     __atomic_store_n(p, val, __ATOMIC_RELEASE);
@@ -126,6 +138,10 @@ static inline uint32_t nvme_dbl_read(const volatile void* bar0, uint32_t off) {
 /* CAP decoding helpers. */
 static inline uint32_t nvme_cap_dstrd(uint64_t cap) {
     return (uint32_t)((cap >> NVME_CAP_DSTRD_SHIFT) & NVME_CAP_DSTRD_MASK);
+}
+/* Longest wait for CSTS.RDY to change, in milliseconds. */
+static inline uint32_t nvme_cap_timeout_ms(uint64_t cap) {
+    return (uint32_t)((cap & NVME_CAP_TO_MASK) >> NVME_CAP_TO_SHIFT) * 500u;
 }
 static inline uint32_t nvme_cap_mqes(uint64_t cap) {
     return (uint32_t)((cap >> NVME_CAP_MQES_SHIFT) & NVME_CAP_MQES_MASK);

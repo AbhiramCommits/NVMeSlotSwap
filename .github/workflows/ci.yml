@@ -43,19 +43,11 @@ jobs:
       - name: Configure TSan
         run: cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DNVMESS_TSAN=ON -DNVMESS_BUILD_TESTS=ON
 
-      - name: Build TSan concurrency test
-        run: cmake --build build-tsan -j --target test_concurrency
+      - name: Build TSan
+        run: cmake --build build-tsan -j
 
-      - name: Run concurrency test under TSan
-        run: ./build-tsan/tests/test_concurrency
-
-      - name: Configure VFIO backend (compile check, Linux only)
-        if: runner.os == 'Linux'
-        run: cmake -S . -B build-vfio -DNVMESS_BACKEND_VFIO=ON -DNVMESS_BUILD_TESTS=OFF
-
-      - name: Build VFIO backend (compile check, Linux only)
-        if: runner.os == 'Linux'
-        run: cmake --build build-vfio -j
+      - name: ctest under TSan
+        run: ctest --test-dir build-tsan --output-on-failure
 
       - name: Short experiment pass
         run: python3 tools/run_experiments.py --quick
@@ -70,3 +62,26 @@ jobs:
             results/summary.json
             results/raw/*.json
           if-no-files-found: warn
+
+  qemu:
+    name: QEMU's NVMe controller
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Allow KVM
+        run: sudo chmod 666 /dev/kvm
+
+      - name: Build the image
+        run: docker build -t nvme-qemu qemu
+
+      - name: Run the driver through VFIO in a guest
+        run: |
+          docker run --rm --device /dev/kvm -v "$PWD":/w -w /w -e OUT=qemu-ci.json \
+            nvme-qemu qemu/run.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-results
+          path: qemu-ci.json

@@ -6,8 +6,8 @@ writes results/raw/*.json, results/summary.json and results/report.md, and
 optionally renders latency_cdf.png / queue_scaling.png when matplotlib is
 installed.  Standard library only otherwise.
 
-The device is the in-repo emulated NVMe controller, so every number here is
-produced by actually running the binary on this host.
+These are self-consistency tests: the driver talks to the emulated controller of this repository.
+qemu/run.sh runs the same driver against a controller that was written independently.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--quick", action="store_true", help="one short repetition per scenario")
     p.add_argument("--reps", type=int, default=3, help="repetitions per scenario (default 3)")
     p.add_argument("--rebuild", action="store_true", help="configure and build before running")
+    p.add_argument("--binary", type=Path, help="use this nvmeslotswap instead of build/")
     p.add_argument("--no-plots", action="store_true", help="skip matplotlib output")
     return p.parse_args()
 
@@ -145,6 +146,7 @@ def summarise(runs: list[dict]) -> dict:
         "dropped_median": median(get("dropped")),
         "failed_max": max([r.get("failed", 0) for r in runs], default=0),
         "integrity_errors_max": max([r.get("integrity_errors", 0) for r in runs], default=0),
+        "readback_errors_max": max([r.get("readback_errors", 0) for r in runs], default=0),
         "eagain_stalls_median": median(get("eagain_stalls")),
         "max_gap_us": median(get("max_gap_us")),
         "controller_downtime_us": median(get("controller_downtime_us")),
@@ -184,20 +186,50 @@ def fmt_us(v: float) -> str:
     return f"{v:.1f} µs"
 
 
+def qemu_section(data: dict) -> list[str]:
+    check = data["image_check"]
+    lines = [
+        "\n## The same driver on QEMU's NVMe controller\n",
+        f"{data['qemu']}, accelerator {data['accelerator']}, through vfio-pci; median of 3 runs, "
+        "worst case for the error columns. Written by `qemu/run.sh`.\n",
+        "| Run | IOPS | Completed | Lost | Failed | Wrong reads | Wrong at the end | p50 | p99 | "
+        "Longest gap | Reset |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    labels = {"io_q1": "I/O, 1 queue", "io_q4": "I/O, 4 queues",
+              "reset_q4": "I/O, 4 queues, controller reset"}
+    for key, label in labels.items():
+        runs = data["runs"][key]
+        s = summarise(runs)
+        reset = fmt_us(s["controller_downtime_us"]) if key == "reset_q4" else "-"
+        lines.append(
+            f"| {label} | {fmt_int(s['iops'])} | {fmt_int(s['completed'])} | {s['dropped_max']} | "
+            f"{s['failed_max']} | {s['integrity_errors_max']} | {s['readback_errors_max']} | "
+            f"{fmt_us(s['p50_us'])} | {fmt_us(s['p99_us'])} | {fmt_us(s['max_gap_us'])} | {reset} |"
+        )
+    staged = data["runs"]["firmware"][0]["image_staged"]
+    lines.append(
+        f"\n- Firmware Image Download: {'accepted' if staged else 'refused (invalid opcode)'}, "
+        "so slot activation was not tested here."
+    )
+    lines.append(
+        f"- Disk image, read outside the guest after the last run: {check['bad_blocks']} bad of "
+        f"{fmt_int(check['blocks'])} blocks; {fmt_int(check['writes_in_image'])} writes in the "
+        f"image, {fmt_int(check['writes_completed'])} counted by the driver."
+    )
+    return lines
+
+
 def write_report(summary: dict, meta: dict) -> None:
     lines: list[str] = []
     lines.append("# NVMeSlotSwap experiment results\n")
     lines.append(f"Generated: {meta['generated']}  \n")
     lines.append(f"Host: {meta['host']}  \n")
-    lines.append(f"Binary: `{meta['binary']}`  \n")
     lines.append(f"Repetitions per scenario: {meta['reps']} (median reported)\n")
     lines.append(
-        "\nThe device is the in-repo emulated NVMe controller; the driver, queues, "
-        "doorbells, PRPs and firmware commands are the real code paths. Latency "
-        "figures come from `LatencyRecorder` in the harness, not from the device "
-        "model's own service-time parameter. The measurement host was a shared "
-        "workstation, so `max_gap` also contains scheduler noise; the 3-run median "
-        "is reported for every metric.\n"
+        "\nThese are driver self-consistency tests: the controller is `src/device_sim.c`, written "
+        "together with the driver. They show that the two agree and that the checks pass, not that "
+        "an SSD would behave this way. Service times are modelled.\n"
     )
 
     def row(key: str) -> dict:
@@ -269,22 +301,9 @@ def write_report(summary: dict, meta: dict) -> None:
         f"{'all' if ca3['verified_all'] else 'some' if ca3['verified_any'] else 'no'} runs."
     )
 
-    lines.append("\n## Takeaway\n")
-    lines.append(
-        f"- CA=3 moved the active slot with **0 controller resets** and "
-        f"**0 dropped commands** across the measured runs, at "
-        f"{fmt_int(ca3['iops'])} IOPS."
-    )
-    lines.append(
-        f"- CA=2 needed a controller reset and queue re-creation costing "
-        f"{fmt_us(ca2['controller_downtime_us'])} of controller downtime; its run "
-        f"delivered {fmt_int(ca2['iops'])} IOPS."
-    )
-    lines.append(
-        f"- The failed commit rolled back to the prior slot with "
-        f"{fc['dropped_max']} dropped commands and {fc['integrity_errors_max']} "
-        f"integrity errors, so the namespace stayed usable."
-    )
+    qemu = RESULTS / "qemu.json"
+    if qemu.exists():
+        lines += qemu_section(json.loads(qemu.read_text()))
 
     (RESULTS / "report.md").write_text("\n".join(lines) + "\n")
 
@@ -352,6 +371,9 @@ def maybe_plot(summary: dict, meta: dict, no_plots: bool) -> list[str]:
 def main() -> int:
     args = parse_args()
     reps = 1 if args.quick else max(1, args.reps)
+    global BINARY
+    if args.binary:
+        BINARY = args.binary.resolve()
     build_if_needed(args.rebuild)
     RESULTS.mkdir(parents=True, exist_ok=True)
     RAW.mkdir(parents=True, exist_ok=True)
@@ -378,7 +400,6 @@ def main() -> int:
     meta = {
         "generated": summary["generated"],
         "host": platform.platform(),
-        "binary": str(BINARY.relative_to(ROOT)),
         "reps": reps,
         "labels": {s["key"]: s["label"] for s in scenarios},
         "queues": {},
@@ -395,9 +416,6 @@ def main() -> int:
     (RESULTS / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     write_report(summary, meta)
     plots = maybe_plot(summary, meta, args.no_plots or args.quick)
-    if not plots and not args.no_plots:
-        with open(RESULTS / "report.md", "a", encoding="utf-8") as fh:
-            fh.write("\n_Plots skipped: matplotlib is not installed in this Python.\n_\n")
 
     failures: list[str] = []
     for scenario in scenarios:
@@ -408,6 +426,8 @@ def main() -> int:
                 failures.append(f"{key}: dropped={data['dropped_max']}")
             if data["integrity_errors_max"] > 0:
                 failures.append(f"{key}: integrity_errors={data['integrity_errors_max']}")
+            if data["readback_errors_max"] > 0:
+                failures.append(f"{key}: readback_errors={data['readback_errors_max']}")
         if scenario["rollback_expected"] and not data["rollback_any"]:
             failures.append(f"{key}: expected a rollback but none occurred")
 

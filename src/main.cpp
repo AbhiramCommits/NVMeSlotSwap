@@ -43,18 +43,22 @@ void print_usage(FILE* out) {
                       "                         --slot N --action 0|1|2|3 [--fail-commit]\n"
                       "  swap-test [options]  Continuous I/O across activation, JSON result\n"
                       "                         --queues N --depth N --warmup-ms N --post-ms N\n"
-                      "                         --action 0|1|2|3|none --rw PCT\n"
+                      "                         --action 0|1|2|3|none|reset --rw PCT\n"
                       "                         [--json PATH] [--fail-commit]\n"
                       "                         [--slot N] [--rev STR] [--size BYTES]\n"
                       "  --help               Show this help\n"
 #ifdef NVMESS_BACKEND_VFIO
                       "\n"
                       "VFIO (Linux, -DNVMESS_BACKEND_VFIO=ON builds only):\n"
-                      "  vfio-probe --vfio-device 0000:01:00.0 --vfio-group /dev/vfio/12\n"
-                      "               Map BAR0 through VFIO and print CAP/VS/CSTS.\n"
+                      "  --vfio-device 0000:01:00.0 --vfio-group /dev/vfio/12\n"
+                      "               Use this PCI controller in info, ident, io and swap-test.\n"
+                      "               They overwrite its first namespace.\n"
+                      "  vfio-probe   Map BAR0 and print CAP/VS/CSTS.\n"
 #endif
     );
 }
+
+constexpr int kResetOnly = 4; /* a controller reset without a firmware change */
 
 struct Options {
     unsigned queues = 4;
@@ -124,6 +128,8 @@ bool parse_opts(int argc, char** argv, Options& o, int start) {
                 return false;
             if (std::strcmp(v, "none") == 0) {
                 o.action = -1;
+            } else if (std::strcmp(v, "reset") == 0) {
+                o.action = kResetOnly;
             } else {
                 o.action = static_cast<int>(std::strtol(v, nullptr, 10));
             }
@@ -192,8 +198,21 @@ nvme_dev_cfg default_cfg() {
     return cfg;
 }
 
-int cmd_info() {
-    nvme::SimBackend backend(default_cfg());
+/* The emulated controller, or the PCI one given by --vfio-device and --vfio-group. */
+std::unique_ptr<nvme::Backend> open_backend(const Options& o, const nvme_dev_cfg& cfg) {
+    if (o.vfio_device.empty() && o.vfio_group.empty()) {
+        return std::make_unique<nvme::SimBackend>(cfg);
+    }
+#ifdef NVMESS_BACKEND_VFIO
+    return std::unique_ptr<nvme::Backend>(nvme::make_vfio_backend(o.vfio_device, o.vfio_group));
+#else
+    throw std::runtime_error("this build has no VFIO support (-DNVMESS_BACKEND_VFIO=ON)");
+#endif
+}
+
+int cmd_info(const Options& o) {
+    auto controller = open_backend(o, default_cfg());
+    nvme::Backend& backend = *controller;
     nvme::NvmeDriver drv(backend);
     drv.reset_and_enable();
     nvme::IdentifyCtrl id = drv.identify_ctrl();
@@ -204,8 +223,11 @@ int cmd_info() {
     return 0;
 }
 
-int cmd_ident() {
-    nvme::SimBackend backend(default_cfg());
+void print_slots(const nvme::FwSlotInfo& info);
+
+int cmd_ident(const Options& o) {
+    auto controller = open_backend(o, default_cfg());
+    nvme::Backend& backend = *controller;
     nvme::NvmeDriver drv(backend);
     drv.reset_and_enable();
     nvme::IdentifyCtrl id = drv.identify_ctrl();
@@ -220,6 +242,10 @@ int cmd_ident() {
                 static_cast<unsigned long long>(ns.nsze * ns.lba_size / (1024 * 1024)));
     std::printf("lba format: lbads=%u (%llu-byte LBAs)\n", ns.lbads,
                 static_cast<unsigned long long>(ns.lba_size));
+    std::printf("firmware download and commit: %s\n",
+                (id.oacs & NVME_OACS_FIRMWARE) != 0 ? "supported" : "not supported");
+    nvme::FirmwareUpdater upd(drv);
+    print_slots(upd.read_slot_log());
     return 0;
 }
 
@@ -622,12 +648,12 @@ std::string status_map_json(const std::map<uint16_t, uint64_t>& m) {
 }
 
 int cmd_swap_test(const Options& o) {
-    if (o.action < -1 || o.action > 3) {
-        std::fprintf(stderr, "nvmeslotswap: --action must be none,0,1,2,3\n");
+    if (o.action < -1 || o.action > kResetOnly) {
+        std::fprintf(stderr, "nvmeslotswap: --action must be none,0,1,2,3,reset\n");
         return 2;
     }
-    if (o.depth < 2 || (o.depth & (o.depth - 1u)) != 0) {
-        std::fprintf(stderr, "nvmeslotswap: --depth must be a power of two\n");
+    if (o.depth < 2 || o.depth > 1023) {
+        std::fprintf(stderr, "nvmeslotswap: --depth must be 2..1023\n");
         return 2;
     }
     if (o.queues == 0 || o.queues > 8) {
@@ -639,11 +665,12 @@ int cmd_swap_test(const Options& o) {
     /* Spawn exactly as many controller executors as the run uses. */
     cfg.max_qid = o.queues;
     cfg.io_worker_threads = o.queues;
-    nvme::SimBackend backend(cfg);
+    auto controller = open_backend(o, cfg);
+    nvme::Backend& backend = *controller;
     nvme::NvmeDriver drv(backend);
     drv.reset_and_enable();
-    if (o.stall_us > 0) {
-        nvme_dev_set_stall(backend.device(), static_cast<uint64_t>(o.stall_us) * 1000ull);
+    if (o.stall_us > 0 && backend.sim_device() != nullptr) {
+        nvme_dev_set_stall(backend.sim_device(), static_cast<uint64_t>(o.stall_us) * 1000ull);
     }
     nvme::IdentifyNs ns = drv.identify_ns(1);
     drv.create_io_queues(o.queues, static_cast<uint16_t>(o.depth));
@@ -675,12 +702,18 @@ int cmd_swap_test(const Options& o) {
     uint64_t stage_us = 0;
     std::string revision = o.rev;
 
-    if (o.action >= 0) {
+    if (o.action >= 0 && o.action != kResetOnly) {
         std::vector<uint8_t> image = nvme::FirmwareUpdater::build_image(revision, o.size, o.seed);
         uint64_t s0 = nvme::now_ns();
         nvme::StageResult sr = upd.stage(o.slot, image, 4096);
         stage_us = (nvme::now_ns() - s0) / 1000;
         staged_ok = sr.ok();
+        if (!staged_ok) {
+            std::fprintf(stderr,
+                         "nvmeslotswap: the controller refused the firmware image: "
+                         "status type 0x%x, code 0x%02x\n",
+                         sr.sct, sr.status);
+        }
         if (staged_ok) {
             drv.set_self_test_fail(o.fail_commit);
             /* For CA=2 the image has to exist in the slot before the
@@ -704,19 +737,12 @@ int cmd_swap_test(const Options& o) {
             r = upd.commit(o.slot, nvme::CommitAction::ReplaceActivateImmediate);
             activation_us = static_cast<double>(nvme::now_ns() - t0) / 1000.0;
             rollback = r.rolled_back;
-        } else if (o.action == 2) {
-            r = upd.commit(o.slot, nvme::CommitAction::Activate);
-            activation_us = static_cast<double>(r.latency_us);
-            wl.pause();
-            uint64_t d0 = nvme::now_ns();
-            drv.controller_reset();
-            drv.reset_and_enable();
-            drv.recreate_io_queues();
-            downtime_us = static_cast<double>(nvme::now_ns() - d0) / 1000.0;
-            wl.resume();
-        } else if (o.action == 1) {
-            r = upd.commit(o.slot, nvme::CommitAction::ReplaceActivate);
-            activation_us = static_cast<double>(r.latency_us);
+        } else if (o.action == 1 || o.action == 2 || o.action == kResetOnly) {
+            if (o.action != kResetOnly) {
+                r = upd.commit(o.slot, o.action == 1 ? nvme::CommitAction::ReplaceActivate
+                                                     : nvme::CommitAction::Activate);
+                activation_us = static_cast<double>(r.latency_us);
+            }
             wl.pause();
             uint64_t d0 = nvme::now_ns();
             drv.controller_reset();
@@ -733,6 +759,7 @@ int cmd_swap_test(const Options& o) {
     sleep_ms(o.post_ms);
     wl.stop();
     nvme::WorkloadStats st = wl.stats();
+    uint64_t readback_errors = st.dropped == 0 ? wl.read_back() : 0;
 
     nvme::FwSlotInfo after = upd.read_slot_log();
     active_after = after.active_slot;
@@ -764,6 +791,9 @@ int cmd_swap_test(const Options& o) {
     j.field("failed", static_cast<unsigned long long>(st.failed));
     j.nested("failed_by_status", status_map_json(st.failed_by_status));
     j.field("integrity_errors", static_cast<unsigned long long>(st.integrity_errors));
+    j.field("readback_errors", static_cast<unsigned long long>(readback_errors));
+    j.field("writes_completed", static_cast<unsigned long long>(st.writes_completed));
+    j.field("image_staged", staged_ok && o.action >= 0 && o.action != kResetOnly);
     j.field("eagain_stalls", static_cast<unsigned long long>(st.eagain_stalls));
     j.field_us("max_gap_us", st.max_gap_us);
     j.field_us("iops", st.iops);
@@ -825,12 +855,15 @@ int cmd_swap_test(const Options& o) {
                  static_cast<unsigned long long>(st.failed),
                  static_cast<unsigned long long>(st.integrity_errors), st.max_gap_us,
                  st.steady.p99_us, downtime_us, rollback ? " rollback" : "");
-    return 0;
+    const bool intact = st.dropped == 0 && st.failed == 0 && st.integrity_errors == 0 &&
+                        readback_errors == 0;
+    return intact && staged_ok ? 0 : 1;
 }
 
 int cmd_io(const Options& o) {
     nvme_dev_cfg cfg = default_cfg();
-    nvme::SimBackend backend(cfg);
+    auto controller = open_backend(o, cfg);
+    nvme::Backend& backend = *controller;
     nvme::NvmeDriver drv(backend);
     drv.reset_and_enable();
     nvme::IdentifyNs ns = drv.identify_ns(1);
@@ -902,8 +935,6 @@ int cmd_vfio_probe(const Options& o) {
     std::printf("BAR0 mapped, doorbell stride %u bytes\n", backend->doorbell_stride());
     std::printf("CAP=0x%016llx (MQES=%u)  VS=0x%08x  CSTS=0x%08x\n",
                 static_cast<unsigned long long>(cap), nvme_cap_mqes(cap) + 1u, vs, csts);
-    std::printf("note: this transport is compile-verified only in this repository;\n"
-                "      the queue layer still requires the in-process controller.\n");
     return 0;
 }
 #endif
@@ -930,10 +961,10 @@ int main(int argc, char** argv) {
 
     try {
         if (std::strcmp(cmd, "info") == 0) {
-            return cmd_info();
+            return cmd_info(opts);
         }
         if (std::strcmp(cmd, "ident") == 0) {
-            return cmd_ident();
+            return cmd_ident(opts);
         }
         if (std::strcmp(cmd, "io") == 0) {
             return cmd_io(opts);

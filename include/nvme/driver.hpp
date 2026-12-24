@@ -69,7 +69,8 @@ enum class CommitAction : uint8_t {
 };
 
 struct StageResult {
-    uint16_t status = 0;
+    uint16_t status = 0; /* status code of the command that failed */
+    uint8_t sct = 0;     /* and its status code type */
     size_t bytes = 0;
     size_t chunks = 0;
     uint64_t elapsed_us = 0;
@@ -118,7 +119,7 @@ private:
 struct QueuePair {
     nvme_qp qp{};
     uint16_t next_cid = 1;
-    uint16_t depth = 0;
+    uint16_t depth = 0; /* ring entries */
 };
 
 class NvmeDriver {
@@ -133,7 +134,7 @@ public:
 
     void reset_and_enable();
     void controller_reset();
-    bool wait_ready(uint32_t timeout_us);
+    bool wait_ready(bool ready);
     bool is_ready();
 
     IdentifyCtrl identify_ctrl();
@@ -141,6 +142,7 @@ public:
     FwSlotInfo read_slot_log();
     void set_number_of_queues(unsigned count);
 
+    /* Queue pairs that can each have `depth` commands outstanding. */
     void create_io_queues(unsigned count, uint16_t depth);
     void recreate_io_queues();
     void destroy_io_queues();
@@ -163,7 +165,7 @@ public:
     static constexpr unsigned kAdminDepth = 32;
 
 private:
-    void init_admin_queue();
+    void create_queue_pair(const QueuePair& q);
     CmdHandle submit_io(unsigned qidx, uint8_t opc, uint64_t slba, uint16_t nlb,
                         const DmaBuffer& buf);
     Completion admin_wait(uint16_t cid);

@@ -1,19 +1,8 @@
 /*
- * backend_vfio.cpp - Linux VFIO transport backend.
+ * backend_vfio.cpp - a real or QEMU-emulated NVMe controller, reached through vfio-pci.
  *
- * Compiled only with -DNVMESS_BACKEND_VFIO=ON on Linux.  This file is the
- * platform seam: it maps a real (or QEMU-emulated) NVMe controller's BAR0 and
- * registers shared DMA memory with the IOMMU.  The NVMe protocol code above
- * the seam is unchanged.
- *
- * STATUS: compile-verified only.  The development host for the measurements in
- * this repository is macOS, so nothing in this file has been executed against
- * a device.  No result in results/ comes from this backend.
- *
- * The current in-tree queue layer still binds to the in-process controller
- * (see NvmeDriver's constructor), so `make_vfio_backend()` gives you a working
- * BAR0/DMA transport that a Linux driver port can build on, but the CLI does
- * not select it yet.  docs/qemu.md has the bind and QEMU steps.
+ * It maps BAR0 and gives the controller access to this process's DMA buffers through the IOMMU.
+ * The NVMe code above it is the same as for the emulated controller. qemu/ runs it.
  */
 #include "nvme/backend.hpp"
 #include "nvme/regs.h"
@@ -29,6 +18,7 @@
 #include <string>
 #include <unordered_map>
 
+#include <linux/pci_regs.h>
 #include <linux/vfio.h>
 
 namespace nvme {
@@ -68,9 +58,6 @@ public:
         if (ioctl(container_, VFIO_CHECK_EXTENSION, VFIO_TYPE1_IOMMU) <= 0) {
             throw std::runtime_error("VFIO type1 IOMMU is not available");
         }
-        if (ioctl(container_, VFIO_SET_IOMMU, VFIO_TYPE1_IOMMU) != 0) {
-            throw std::runtime_error(errno_text("VFIO_SET_IOMMU"));
-        }
 
         group_ = open(group_path.c_str(), O_RDWR | O_CLOEXEC);
         if (group_ < 0) {
@@ -87,6 +74,10 @@ public:
         }
         if (ioctl(group_, VFIO_GROUP_SET_CONTAINER, &container_) != 0) {
             throw std::runtime_error(errno_text("VFIO_GROUP_SET_CONTAINER"));
+        }
+        /* Only possible once the container has a group. */
+        if (ioctl(container_, VFIO_SET_IOMMU, VFIO_TYPE1_IOMMU) != 0) {
+            throw std::runtime_error(errno_text("VFIO_SET_IOMMU"));
         }
         device_ = ioctl(group_, VFIO_GROUP_GET_DEVICE_FD, device_path.c_str());
         if (device_ < 0) {
@@ -110,9 +101,19 @@ public:
             bar_ = nullptr;
             throw std::runtime_error(errno_text("mmap BAR0"));
         }
+        enable_bus_master();
         uint64_t cap = nvme_mmio_read64(bar_, NVME_REG_CAP);
         stride_ = 4u << nvme_cap_dstrd(cap);
         dma_next_iova_ = kVfioIovaBase;
+        transport_.bar0 = bar_;
+        transport_.doorbell_stride = stride_;
+        transport_.ctx = this;
+        transport_.dma_map = [](void *ctx, size_t len, uint64_t *iova) {
+            return static_cast<VfioBackend *>(ctx)->dma_alloc(len, iova);
+        };
+        transport_.dma_unmap = [](void *ctx, void *ptr) {
+            static_cast<VfioBackend *>(ctx)->dma_free(ptr);
+        };
     }
 
     ~VfioBackend() override
@@ -148,13 +149,8 @@ public:
             return nullptr;
         }
         size_t aligned = static_cast<size_t>(align_up(len, kVfioPage));
-        void *ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
-        if (ptr == MAP_FAILED) {
-            /* Hugepages are optional; 4 KiB anonymous memory works too. */
-            ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        }
+        void *ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                         -1, 0);
         if (ptr == MAP_FAILED) {
             return nullptr;
         }
@@ -188,8 +184,30 @@ public:
 
     const char *name() const override { return "vfio"; }
     bool is_simulated() const override { return false; }
+    const nvme_transport *transport() const override { return &transport_; }
 
 private:
+    /* Without this bit in the PCI command register, the device may not read or write memory. */
+    void enable_bus_master()
+    {
+        struct vfio_region_info config;
+        std::memset(&config, 0, sizeof(config));
+        config.argsz = sizeof(config);
+        config.index = VFIO_PCI_CONFIG_REGION_INDEX;
+        if (ioctl(device_, VFIO_DEVICE_GET_REGION_INFO, &config) != 0) {
+            throw std::runtime_error(errno_text("VFIO_DEVICE_GET_REGION_INFO(config)"));
+        }
+        const off_t at = static_cast<off_t>(config.offset) + PCI_COMMAND;
+        uint16_t command = 0;
+        if (pread(device_, &command, sizeof(command), at) != sizeof(command)) {
+            throw std::runtime_error(errno_text("read the PCI command register"));
+        }
+        command |= PCI_COMMAND_MASTER;
+        if (pwrite(device_, &command, sizeof(command), at) != sizeof(command)) {
+            throw std::runtime_error(errno_text("write the PCI command register"));
+        }
+    }
+
     int unmap(const DmaRegion &region)
     {
         struct vfio_iommu_type1_dma_unmap unmap_req;
@@ -208,6 +226,7 @@ private:
     void *bar_ = nullptr;
     size_t bar_size_ = 0;
     uint32_t stride_ = 4;
+    nvme_transport transport_{};
     uint64_t dma_next_iova_ = kVfioIovaBase;
     std::unordered_map<void *, DmaRegion> regions_;
 };

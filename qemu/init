@@ -1,0 +1,14 @@
+#!/bin/busybox sh
+# First process of the guest: give the NVMe controller to vfio-pci, run /tests.sh, switch off.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs dev /dev
+for m in vfio-pci vfio_iommu_type1; do modprobe $m; done
+for d in /sys/bus/pci/devices/*; do [ "$(cat $d/class)" = 0x010802 ] && export BDF=${d##*/}; done
+echo vfio-pci > /sys/bus/pci/devices/$BDF/driver_override
+echo $BDF > /sys/bus/pci/drivers_probe
+export GROUP=/dev/vfio/$(basename $(readlink /sys/bus/pci/devices/$BDF/iommu_group))
+export VFIO="--vfio-device $BDF --vfio-group $GROUP"
+echo "guest: $(uname -rm), controller $BDF, group $GROUP"
+sh /tests.sh 2>&1
+echo "guest: finished"
+poweroff -f

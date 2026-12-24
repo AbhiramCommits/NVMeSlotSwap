@@ -46,8 +46,8 @@ struct dev_q {
     uint64_t cq_iova;
     uint16_t sq_depth;
     uint16_t cq_depth;
-    uint16_t sq_head; /* free-running 16-bit SQ head (memory index = head % depth) */
-    uint16_t cq_tail; /* free-running 16-bit CQ tail */
+    uint16_t sq_head; /* ring index of the next SQE */
+    uint16_t cq_tail; /* ring index of the next CQE */
     uint8_t cq_phase; /* expected phase of the next CQE to write */
     int configured;
     int active;
@@ -96,6 +96,9 @@ struct nvme_dev {
     uint64_t last_activation_ns;
 
     uint32_t cq_errors;
+    struct nvme_transport transport;
+    uint32_t lose_writes;
+    uint32_t lose_completions;
 };
 
 /* ------------------------------------------------------------------ */
@@ -324,7 +327,7 @@ static int prp_copy(nvme_dev_t* dev, uint64_t prp1, uint64_t prp2, uint8_t* buf,
 /* ------------------------------------------------------------------ */
 static void post_cqe(nvme_dev_t* dev, struct dev_q* q, uint16_t qid, uint16_t cid, uint32_t cdw0,
                      uint16_t sc, uint16_t sct, int dnr) {
-    uint16_t index = (uint16_t)(q->cq_tail % q->cq_depth);
+    uint16_t index = q->cq_tail;
     uint8_t* raw =
         dev_ptr(dev, q->cq_iova + (uint64_t)index * NVME_CQ_ENTRY_SIZE, NVME_CQ_ENTRY_SIZE);
     if (raw == NULL) {
@@ -341,8 +344,8 @@ static void post_cqe(nvme_dev_t* dev, struct dev_q* q, uint16_t qid, uint16_t ci
     cqe->cid = cid;
     __atomic_store_n(&cqe->status, status, __ATOMIC_RELEASE);
 
-    q->cq_tail++;
-    if (q->cq_tail % q->cq_depth == 0) {
+    q->cq_tail = (uint16_t)((q->cq_tail + 1u) % q->cq_depth);
+    if (q->cq_tail == 0) {
         q->cq_phase ^= 1u;
     }
 }
@@ -385,15 +388,18 @@ static void fill_id_ctrl(nvme_dev_t* dev, struct nvme_id_ctrl* id) {
     id->mdts = 7; /* 2^12 * 32 = 128 KiB max transfer */
     id->cntlid = 1;
     id->ver = 0x00010400u;
-    id->oacs = NVME_OACS_GET_LOG_PAGE | NVME_OACS_FW_DOWNLOAD | NVME_OACS_FW_COMMIT;
+    id->oacs = NVME_OACS_FIRMWARE;
     id->acl = 3;
     id->aerl = 3;
     id->frmw =
-        (uint8_t)(NVME_FRMW_SLOT1_RO | ((NVME_FW_SLOT_COUNT - 1u) << NVME_FRMW_NUM_SLOTS_SHIFT));
+        (uint8_t)(NVME_FRMW_SLOT1_RO | (NVME_FW_SLOT_COUNT << NVME_FRMW_NUM_SLOTS_SHIFT) |
+                  NVME_FRMW_ACTIVATE_WITHOUT_RESET);
     id->lpa = 0;
     id->elpe = 63;
     id->npss = 0;
     id->mtfa = 0;
+    id->sqes = 0x66; /* 64-byte entries */
+    id->cqes = 0x44; /* 16-byte entries */
     id->nn = 1;
     id->oncs = 0x0004; /* write zeroes */
     id->vwc = 0;
@@ -455,12 +461,24 @@ static struct cmd_result err_result(uint16_t sc) {
     return r;
 }
 
+/* The status of a firmware command. Except for bad fields, these codes are command specific. */
+static struct cmd_result fw_result(uint16_t sc) {
+    if (sc == NVME_SC_SUCCESS) {
+        return ok_result(0);
+    }
+    struct cmd_result r = err_result(sc);
+    if (sc != NVME_SC_INVALID_FIELD) {
+        r.sct = NVME_SCT_COMMAND_SPECIFIC;
+    }
+    r.dnr = sc != NVME_SC_FW_ACTIVATION_REQUIRES_RESET;
+    return r;
+}
+
 static struct cmd_result exec_create_cq(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
-    uint16_t qid = (uint16_t)(sqe->cdw10 >> 16);
-    uint16_t qsize = (uint16_t)(sqe->cdw10 & 0xFFFFu);
+    uint16_t qid = (uint16_t)(sqe->cdw10 & 0xFFFFu);
+    uint16_t qsize = (uint16_t)(sqe->cdw10 >> 16);
     uint16_t depth = (uint16_t)(qsize + 1u);
-    if (qid == 0 || qid > dev->max_qid || depth < 2 || depth > 4096 ||
-        (depth & (depth - 1u)) != 0) {
+    if (qid == 0 || qid > dev->max_qid || depth < 2 || depth > 4096) {
         return err_result(NVME_SC_INVALID_FIELD);
     }
     if ((sqe->cdw11 & 1u) == 0) {
@@ -482,12 +500,11 @@ static struct cmd_result exec_create_cq(nvme_dev_t* dev, const struct nvme_sqe* 
 }
 
 static struct cmd_result exec_create_sq(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
-    uint16_t qid = (uint16_t)(sqe->cdw10 >> 16);
-    uint16_t qsize = (uint16_t)(sqe->cdw10 & 0xFFFFu);
+    uint16_t qid = (uint16_t)(sqe->cdw10 & 0xFFFFu);
+    uint16_t qsize = (uint16_t)(sqe->cdw10 >> 16);
     uint16_t depth = (uint16_t)(qsize + 1u);
     uint16_t cqid = (uint16_t)(sqe->cdw11 >> 16);
-    if (qid == 0 || qid > dev->max_qid || depth < 2 || depth > 4096 ||
-        (depth & (depth - 1u)) != 0) {
+    if (qid == 0 || qid > dev->max_qid || depth < 2 || depth > 4096) {
         return err_result(NVME_SC_INVALID_FIELD);
     }
     if (cqid != qid) {
@@ -534,7 +551,7 @@ static void teardown_queue(nvme_dev_t* dev, struct dev_q* q) {
 }
 
 static struct cmd_result exec_delete_sq(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
-    uint16_t qid = (uint16_t)(sqe->cdw10 >> 16);
+    uint16_t qid = (uint16_t)(sqe->cdw10 & 0xFFFFu);
     if (qid == 0 || qid > dev->max_qid) {
         return err_result(NVME_SC_INVALID_FIELD);
     }
@@ -547,7 +564,7 @@ static struct cmd_result exec_delete_sq(nvme_dev_t* dev, const struct nvme_sqe* 
 }
 
 static struct cmd_result exec_delete_cq(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
-    uint16_t qid = (uint16_t)(sqe->cdw10 >> 16);
+    uint16_t qid = (uint16_t)(sqe->cdw10 & 0xFFFFu);
     if (qid == 0 || qid > dev->max_qid) {
         return err_result(NVME_SC_INVALID_FIELD);
     }
@@ -590,7 +607,7 @@ static struct cmd_result exec_identify(nvme_dev_t* dev, const struct nvme_sqe* s
 static struct cmd_result exec_get_log_page(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
     uint32_t lid = sqe->cdw10 & 0xFFu;
     uint32_t numd = ((sqe->cdw10 >> 16) & 0xFFFu) + 1u; /* dwords */
-    uint32_t ofst = sqe->cdw11 * 4u;                    /* bytes */
+    uint32_t ofst = sqe->cdw12; /* bytes (LPOL) */
     uint8_t data[NVMESS_MAX_ADMIN_DWORDS * 4u];
     uint8_t page[512];
 
@@ -627,11 +644,21 @@ static struct cmd_result exec_features(nvme_dev_t* dev, const struct nvme_sqe* s
     if (fid != NVME_FEAT_NUM_QUEUES) {
         return err_result(NVME_SC_INVALID_FIELD);
     }
-    uint32_t nsqr = set ? (sqe->cdw11 & 0xFFFFu) : dev->max_qid;
-    uint32_t ncqr = set ? (sqe->cdw11 >> 16) : dev->max_qid;
-    if (nsqr > dev->max_qid || ncqr > dev->max_qid) {
-        nsqr = dev->max_qid;
-        ncqr = dev->max_qid;
+    if (set) { /* only allowed before the first I/O queue exists */
+        for (uint32_t qid = 1; qid <= dev->max_qid; ++qid) {
+            if (dev->q[qid].cq_depth != 0) {
+                return err_result(NVME_SC_COMMAND_SEQUENCE);
+            }
+        }
+    }
+    uint32_t nsqr = set ? (sqe->cdw11 & 0xFFFFu) : dev->max_qid - 1u;
+    uint32_t ncqr = set ? (sqe->cdw11 >> 16) : dev->max_qid - 1u;
+    /* Zero-based counts. */
+    if (nsqr >= dev->max_qid) {
+        nsqr = dev->max_qid - 1u;
+    }
+    if (ncqr >= dev->max_qid) {
+        ncqr = dev->max_qid - 1u;
     }
     return ok_result((ncqr << 16) | nsqr);
 }
@@ -649,10 +676,7 @@ static struct cmd_result exec_fw_download(nvme_dev_t* dev, const struct nvme_sqe
         return err_result(NVME_SC_INVALID_FIELD);
     }
     uint16_t sc = fw_mgr_download_chunk(&dev->fw, ofst, chunk, len);
-    if (sc != NVME_SC_SUCCESS) {
-        return err_result(sc);
-    }
-    return ok_result(0);
+    return fw_result(sc);
 }
 
 static struct cmd_result exec_fw_commit(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
@@ -667,7 +691,7 @@ static struct cmd_result exec_fw_commit(nvme_dev_t* dev, const struct nvme_sqe* 
      */
     uint16_t st = fw_mgr_prepare(&dev->fw, slot, action);
     if (st != NVME_SC_SUCCESS) {
-        return err_result(st);
+        return fw_result(st);
     }
 
     quiesce = (action == (uint8_t)NVME_FW_CA_REPLACE_ACTIVATE_IMMEDIATE && slot > NVME_FW_SLOT1 &&
@@ -700,7 +724,7 @@ static struct cmd_result exec_fw_commit(nvme_dev_t* dev, const struct nvme_sqe* 
         sleep_ns(1500000);
         set_csts(dev, mmio_rd32(dev, NVME_REG_CSTS) & ~NVME_CSTS_CFS);
     }
-    return err_result(res.status);
+    return fw_result(res.status);
 }
 
 static struct cmd_result exec_admin(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
@@ -733,6 +757,16 @@ static struct cmd_result exec_admin(nvme_dev_t* dev, const struct nvme_sqe* sqe)
 /* ------------------------------------------------------------------ */
 /* I/O command execution                                               */
 /* ------------------------------------------------------------------ */
+static int take_fault(uint32_t* left) {
+    uint32_t n = __atomic_load_n(left, __ATOMIC_RELAXED);
+    while (n != 0) {
+        if (__atomic_compare_exchange_n(left, &n, n - 1u, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static struct cmd_result exec_io(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
     uint64_t slba = ((uint64_t)sqe->cdw11 << 32) | sqe->cdw10;
     uint32_t nlb = (sqe->cdw12 & 0xFFFFu) + 1u;
@@ -752,11 +786,15 @@ static struct cmd_result exec_io(nvme_dev_t* dev, const struct nvme_sqe* sqe) {
         return err_result(NVME_SC_INVALID_FIELD);
     }
     if (slba >= dev->ns_lbas || (uint64_t)nlb > dev->ns_lbas - slba) {
-        return err_result(NVME_SC_INVALID_FIELD);
+        return err_result(NVME_SC_LBA_OUT_OF_RANGE);
     }
     bytes = (uint64_t)nlb * NVME_LBA_SIZE;
     if (bytes > 1024u * 1024u) {
         return err_result(NVME_SC_INVALID_FIELD);
+    }
+
+    if (sqe->opc == NVME_IO_WRITE && take_fault(&dev->lose_writes)) {
+        return ok_result(0);
     }
 
     uint8_t* host = (uint8_t*)dev->ns + (size_t)slba * NVME_LBA_SIZE;
@@ -806,11 +844,14 @@ static int run_queue(nvme_dev_t* dev, uint16_t qid, uint32_t* rng, int max) {
             break;
         }
         tail = nvme_dbl_read(dev->bar0, NVME_SQ_DBL(qid, dev->stride));
-        if (q->sq_depth == 0 || q->sq_head == (uint16_t)tail) {
+        /* Like a real controller: ignore a tail outside the ring, and wait while the CQ is full. */
+        if (q->sq_depth == 0 || q->cq_depth == 0 || tail >= q->sq_depth || q->sq_head == tail ||
+            (q->cq_tail + 1u) % q->cq_depth ==
+                nvme_dbl_read(dev->bar0, NVME_CQ_DBL(qid, dev->stride))) {
             q_leave(q);
             break;
         }
-        raw = dev_ptr(dev, q->sq_iova + (uint64_t)(q->sq_head % q->sq_depth) * NVME_SQ_ENTRY_SIZE,
+        raw = dev_ptr(dev, q->sq_iova + (uint64_t)q->sq_head * NVME_SQ_ENTRY_SIZE,
                       NVME_SQ_ENTRY_SIZE);
         if (raw == NULL) {
             q_leave(q);
@@ -821,7 +862,7 @@ static int run_queue(nvme_dev_t* dev, uint16_t qid, uint32_t* rng, int max) {
         struct nvme_sqe sqe_copy;
         memcpy(&sqe_copy, raw, sizeof(sqe_copy));
         uint16_t cid = sqe_copy.cid;
-        q->sq_head++;
+        q->sq_head = (uint16_t)((q->sq_head + 1u) % q->sq_depth);
 
         if (qid == 0) {
             res = exec_admin(dev, &sqe_copy);
@@ -832,7 +873,9 @@ static int run_queue(nvme_dev_t* dev, uint16_t qid, uint32_t* rng, int max) {
             }
         }
         __atomic_add_fetch(&q->commands, 1, __ATOMIC_RELAXED);
-        post_cqe(dev, q, qid, cid, res.cdw0, res.sc, res.sct, res.dnr);
+        if (qid == 0 || !take_fault(&dev->lose_completions)) {
+            post_cqe(dev, q, qid, cid, res.cdw0, res.sc, res.sct, res.dnr);
+        }
         q_leave(q);
         done++;
     }
@@ -851,17 +894,17 @@ static int run_admin_reject(nvme_dev_t* dev) {
             break;
         }
         tail = nvme_dbl_read(dev->bar0, NVME_SQ_DBL(0, dev->stride));
-        if (q->sq_head == (uint16_t)tail) {
+        if (tail >= q->sq_depth || q->sq_head == tail) {
             break;
         }
-        raw = dev_ptr(dev, q->sq_iova + (uint64_t)(q->sq_head % q->sq_depth) * NVME_SQ_ENTRY_SIZE,
+        raw = dev_ptr(dev, q->sq_iova + (uint64_t)q->sq_head * NVME_SQ_ENTRY_SIZE,
                       NVME_SQ_ENTRY_SIZE);
         if (raw == NULL) {
             break;
         }
         struct nvme_sqe sqe_copy;
         memcpy(&sqe_copy, raw, sizeof(sqe_copy));
-        q->sq_head++;
+        q->sq_head = (uint16_t)((q->sq_head + 1u) % q->sq_depth);
         post_cqe(dev, q, 0, sqe_copy.cid, 0, NVME_SC_INVALID_FIELD, NVME_SCT_GENERIC, 1);
         done++;
     }
@@ -1060,6 +1103,14 @@ void nvme_dev_cfg_default(struct nvme_dev_cfg* cfg) {
     cfg->dma_arena_bytes = 128u * 1024u * 1024u;
 }
 
+static void* transport_map(void* ctx, size_t len, uint64_t* iova) {
+    return nvme_dev_dma_map((nvme_dev_t*)ctx, len, iova);
+}
+
+static void transport_unmap(void* ctx, void* ptr) {
+    nvme_dev_dma_unmap((nvme_dev_t*)ctx, ptr);
+}
+
 nvme_dev_t* nvme_dev_create(const struct nvme_dev_cfg* cfg) {
     nvme_dev_t* dev;
     uint64_t cap;
@@ -1081,6 +1132,10 @@ nvme_dev_t* nvme_dev_create(const struct nvme_dev_cfg* cfg) {
     dev->max_qid = cfg->max_qid;
     dev->ns_lbas = cfg->ns_lba_count;
     dev->stride = cfg->doorbell_stride;
+    dev->transport.doorbell_stride = dev->stride;
+    dev->transport.ctx = dev;
+    dev->transport.dma_map = transport_map;
+    dev->transport.dma_unmap = transport_unmap;
     dev->stall_ns = 1500000ull; /* 1.5 ms default quiesce window */
     pthread_mutex_init(&dev->dma_mu, NULL);
 
@@ -1091,6 +1146,7 @@ nvme_dev_t* nvme_dev_create(const struct nvme_dev_cfg* cfg) {
         goto fail;
     }
     memset(dev->bar0, 0, dev->bar0_size);
+    dev->transport.bar0 = dev->bar0;
 
     dev->dma_size = cfg->dma_arena_bytes;
     if (dev->dma_size < 16u * 1024u * 1024u) {
@@ -1196,6 +1252,18 @@ volatile void* nvme_dev_bar0(nvme_dev_t* dev) {
 
 uint32_t nvme_dev_bar0_size(const nvme_dev_t* dev) {
     return (uint32_t)dev->bar0_size;
+}
+
+void nvme_dev_lose_writes(nvme_dev_t* dev, uint32_t count) {
+    __atomic_store_n(&dev->lose_writes, count, __ATOMIC_RELAXED);
+}
+
+void nvme_dev_lose_completions(nvme_dev_t* dev, uint32_t count) {
+    __atomic_store_n(&dev->lose_completions, count, __ATOMIC_RELAXED);
+}
+
+const struct nvme_transport* nvme_dev_transport(const nvme_dev_t* dev) {
+    return &dev->transport;
 }
 
 uint32_t nvme_dev_doorbell_stride(const nvme_dev_t* dev) {

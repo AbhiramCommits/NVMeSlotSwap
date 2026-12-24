@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local CI: sanitizer builds, the full GoogleTest suite, a TSan concurrency run,
+# Local CI: sanitizer builds, the full GoogleTest suite, the suite under TSan,
 # and a short experiment pass.  Mirrors .github/workflows/ci.yml.
 set -euo pipefail
 
@@ -12,11 +12,11 @@ cmake -S . -B build-ci -DCMAKE_BUILD_TYPE=Debug -DNVMESS_SANITIZE=ON \
 cmake --build build-ci -j
 ctest --test-dir build-ci --output-on-failure
 
-echo "==> ThreadSanitizer build + concurrency test"
+echo "==> ThreadSanitizer build"
 cmake -S . -B build-ci-tsan -DCMAKE_BUILD_TYPE=Debug -DNVMESS_TSAN=ON \
       -DNVMESS_BUILD_TESTS=ON
-cmake --build build-ci-tsan -j --target test_concurrency
-./build-ci-tsan/tests/test_concurrency
+cmake --build build-ci-tsan -j
+ctest --test-dir build-ci-tsan --output-on-failure
 
 echo "==> Release build and short experiment pass"
 cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNVMESS_BUILD_TESTS=ON
